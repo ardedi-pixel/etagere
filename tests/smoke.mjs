@@ -1,0 +1,17 @@
+import { createRequire } from 'module';
+const { chromium, devices } = createRequire(import.meta.url)('playwright');
+const base = process.env.BASE || 'http://localhost:8123/';
+const out = process.env.OUT || '/tmp/claude-0/s/314963076720/scratchpad/shots';
+const b = await chromium.launch();
+const ctx = await b.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1 });
+const p = await ctx.newPage();
+p.on('console', m => { if (m.type() !== 'log') console.log('[console]', m.type(), m.text()); });
+p.on('pageerror', e => console.log('[pageerror]', e.message));
+await p.goto(base);
+await p.waitForTimeout(800);
+await p.screenshot({ path: out + '/01-empty.png' });
+await p.click('#addButton'); await p.waitForTimeout(300);
+await p.screenshot({ path: out + '/02-addsheet.png' });
+await p.click('#chooseManual'); await p.waitForTimeout(300);
+await p.screenshot({ path: out + '/03-form.png' });
+await b.close();

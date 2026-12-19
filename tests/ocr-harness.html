@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>OCR harness</title>
+<script type="module">
+import { readText } from '../js/ocr.js';
+import { analyze } from '../js/recognize.js';
+import { loadImage } from '../js/images.js';
+window.runOcr = async (file, space) => {
+  const blob = await (await fetch('fixtures/' + file)).blob();
+  const img = await loadImage(blob);
+  const t0 = performance.now();
+  const ocr = await readText(img);
+  const result = analyze(ocr, { space });
+  return { ms: Math.round(performance.now() - t0), lines: ocr.lines.map(l => [l.text.trim(), Math.round(l.confidence), l.bbox.y1 - l.bbox.y0]), ...result, fullText: undefined };
+};
+window.ready = true;
+</script>
