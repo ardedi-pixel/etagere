@@ -324,7 +324,11 @@ await test('hors ligne : l’app et la lecture des captures fonctionnent sans r�
   await fresh.page.evaluate(() => navigator.serviceWorker.ready);
   await fresh.page.reload();
   // Laisser le service worker mettre en cache le moteur OCR.
-  await fresh.page.waitForFunction(async () => (await (await caches.open((await caches.keys())[0])).keys()).length >= 20, null, { timeout: 30000, polling: 500 });
+  await fresh.page.waitForFunction(async () => {
+    let n = 0;
+    for (const k of await caches.keys()) n += (await (await caches.open(k)).keys()).length;
+    return n >= 22;
+  }, null, { timeout: 30000, polling: 500 });
   await fresh.ctx.setOffline(true);
   await fresh.page.reload();
   await fresh.page.waitForSelector('#emptyState:not([hidden])');
@@ -334,6 +338,23 @@ await test('hors ligne : l’app et la lecture des captures fonctionnent sans r�
   await fresh.page.waitForSelector('#analysis.done', { timeout: 60000 });
   assert.equal(await fresh.page.inputValue('#itemName'), 'One Piece');
   await fresh.ctx.close();
+});
+
+await test('mise à jour : bandeau « Mettre à jour » quand une nouvelle version est publiée', async () => {
+  const fresh = await newPage();
+  try {
+    await fresh.page.goto(BASE);
+    await fresh.page.waitForTimeout(2500);
+    assert.equal(await fresh.page.isVisible('#updateBanner'), false, 'pas de bandeau sans nouvelle version');
+    await fresh.page.route('**/version.json*', r => r.fulfill({ contentType: 'application/json', body: '{"v":"99.0.0"}' }));
+    // Retour dans l'app (comme en la rouvrant depuis l'écran d'accueil)
+    await fresh.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await fresh.page.waitForSelector('#updateBanner:not([hidden])', { timeout: 5000 });
+    await fresh.page.waitForTimeout(1000); // fin de l'animation d'arrivée
+    const box = await fresh.page.locator('#updateButton').boundingBox();
+    assert.ok(box.height >= 44 && box.y >= 0, 'bouton visible et assez grand');
+    await Promise.all([fresh.page.waitForEvent('load', { timeout: 10000 }), fresh.page.click('#updateButton')]);
+  } finally { await fresh.ctx.close(); }
 });
 
 // Tailles d'écran : pas de débordement horizontal, captures pour contrôle visuel.
@@ -349,7 +370,7 @@ for (const [w, h, label] of sizes) {
     await page.locator('.card .card-main').first().click();
     await page.waitForSelector('#itemSheet[open]');
     try {
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(800); // fin de l'animation d'ouverture
       const sheet = await page.locator('#itemSheet').boundingBox();
       await page.screenshot({ path: path.join(OUT, `size-${label}-form.png`) });
       assert.ok(sheet.y >= -1 && sheet.width <= w + 1 && sheet.y + sheet.height <= h + 1, 'la fiche tient dans l’écran ' + JSON.stringify(sheet));

@@ -2,6 +2,7 @@ import { openDatabase, getAllItems, putItem, putItems, deleteItem, storageStatus
 import { loadImage, makeIllustration, imageToBlob, arrayBufferToDataUrl, dataUrlToImage } from './images.js';
 import { analyze, BOOK_CATEGORIES, fold, parsePrice, priceToNumber } from './recognize.js';
 import { readText, warmUp } from './ocr.js';
+import { artCover, palette, illustration, enableTilt, coverflow } from './visuals.js';
 
 // ---------------------------------------------------------------------------
 // Constantes
@@ -243,6 +244,8 @@ function categoryLabel(item) {
 function render() {
   const watch = prefs.space === 'watchlist';
   $('spaceTitle').textContent = watch ? 'Watchlist' : 'Wishlist';
+  $('spaceTitle').dataset.text = $('spaceTitle').textContent;
+  document.body.classList.toggle('space-wishlist', !watch);
   document.title = watch ? 'Étagère · Watchlist' : 'Étagère · Wishlist';
   document.querySelectorAll('.tab').forEach(t => {
     const on = t.dataset.space === prefs.space;
@@ -268,7 +271,8 @@ function render() {
   });
   $('searchInput').placeholder = watch ? 'Rechercher un titre, un auteur…' : 'Rechercher un article, un site…';
   renderSummary();
-  renderGrid();
+  renderHero();
+  renderGrid({ animate: true });
   renderInstallBanner();
   renderBackupBanner();
 }
@@ -305,10 +309,10 @@ function cardHtml(item) {
   const src = imageUrl(item);
   const sub = product ? [item.price, hostOf(item.url)].filter(Boolean).join(' · ') : item.creator;
   const doneLabel = product ? (item.done ? 'Marquer comme à acheter' : 'Marquer comme acheté') : (item.done ? 'Remettre à découvrir' : 'Marquer comme terminé');
-  return `<article class="card ${product ? 'product' : ''} ${item.done ? 'done' : ''}" data-id="${esc(item.id)}">
+  return `<article class="card t-${item.type} ${product ? 'product' : ''} ${item.done ? 'done' : ''}" data-id="${esc(item.id)}">
     <div class="cover-wrap">
       <button type="button" class="card-main" data-act="open" aria-label="Ouvrir ${esc(item.name)}">
-        <span class="cover ${src ? '' : 'placeholder'}" style="display:block">${src ? `<img src="${src}" alt="" loading="lazy" decoding="async">` : `<span class="placeholder-text">${esc(item.name)}</span>`}</span>
+        <span class="cover ${src ? '' : 'placeholder'}">${src ? `<img src="${src}" alt="" loading="lazy" decoding="async"><span class="art-shine"></span>` : artCover(item)}</span>
       </button>
       <button type="button" class="check-btn" data-act="toggle" aria-pressed="${item.done}" aria-label="${esc(doneLabel)} : ${esc(item.name)}"><span>${ICONS.check}</span></button>
       ${product && item.url ? `<a class="link-badge" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" aria-label="Ouvrir la page d’achat de ${esc(item.name)}"><span>${ICONS.external}</span></a>` : ''}
@@ -321,10 +325,18 @@ function cardHtml(item) {
   </article>`;
 }
 
-function renderGrid() {
+function renderGrid({ animate = false } = {}) {
   const items = visibleItems();
   $('resultCount').textContent = plural(items.length, 'élément');
-  $('grid').innerHTML = items.map(cardHtml).join('');
+  const grid = $('grid');
+  grid.innerHTML = items.map(cardHtml).join('');
+  if (animate) {
+    grid.classList.remove('enter');
+    void grid.offsetWidth;
+    grid.classList.add('enter');
+    clearTimeout(renderGrid.timer);
+    renderGrid.timer = setTimeout(() => grid.classList.remove('enter'), 1400);
+  }
   const empty = items.length === 0;
   $('emptyState').hidden = !empty;
   $('grid').hidden = empty;
@@ -334,8 +346,60 @@ function renderGrid() {
     $('emptyTitle').textContent = searching ? 'Aucun résultat' : anyInSpace ? 'Rien dans ce filtre' : prefs.space === 'watchlist' ? 'Ta watchlist est vide' : 'Ta wishlist est vide';
     $('emptyText').textContent = searching ? 'Essaie un autre mot ou change de filtre.' : anyInSpace ? 'Change de catégorie ou de statut pour voir tes autres fiches.' : 'Ajoute une capture d’écran depuis ta galerie ou saisis un titre.';
     $('emptyAdd').hidden = searching || anyInSpace;
+    const kind = prefs.space === 'wishlist' ? 'wishlist' : 'watchlist';
+    if ($('emptyIllus').dataset.kind !== kind) { $('emptyIllus').innerHTML = illustration(kind); $('emptyIllus').dataset.kind = kind; }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Carrousel 3D « À la une »
+// ---------------------------------------------------------------------------
+const flow = coverflow($('flow'), { onCenter: el => showHeroItem(el.dataset.id) });
+
+function heroItems() {
+  return state.items
+    .filter(i => inSpace(i) && !i.done)
+    .filter(i => prefs.space !== 'watchlist' || prefs.type === 'all' || i.type === prefs.type)
+    .filter(i => !(prefs.space === 'watchlist' && prefs.type === 'book' && prefs.bookCat !== 'all' && i.category !== prefs.bookCat))
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 12);
+}
+
+function renderHero() {
+  const items = heroItems();
+  const show = items.length >= 3 && !state.search.trim();
+  $('hero').hidden = !show;
+  if (!show) { $('flow').innerHTML = ''; return; }
+  const key = items.map(i => `${i.id}:${i.updatedAt}`).join('|');
+  if ($('flow').dataset.key === key) return;
+  $('flow').dataset.key = key;
+  $('flow').innerHTML = items.map(item => {
+    const src = imageUrl(item);
+    return `<button type="button" class="flow-item t-${item.type}" data-id="${esc(item.id)}" aria-label="${esc(item.name)}">
+      <span class="flow-cover">${src ? `<img src="${src}" alt="" decoding="async"><span class="art-shine"></span>` : artCover(item)}</span>
+    </button>`;
+  }).join('');
+  $('flow').scrollLeft = 0;
+  requestAnimationFrame(() => flow.refresh());
+}
+
+function showHeroItem(id) {
+  const item = state.items.find(i => i.id === id);
+  if (!item) return;
+  $('heroTitle').textContent = item.name;
+  $('heroCat').textContent = item.type === 'wishlist' ? [item.price, hostOf(item.url)].filter(Boolean).join(' · ') || 'Wishlist' : [categoryLabel(item), item.creator].filter(Boolean).join(' · ');
+  const src = imageUrl(item);
+  const amb = $('heroAmbient');
+  amb.style.backgroundImage = src ? `url("${src}")` : palette(item).bg;
+}
+
+$('flow').addEventListener('click', e => {
+  const el = e.target.closest('.flow-item.is-center');
+  const item = el && state.items.find(i => i.id === el.dataset.id);
+  if (item) openForm({ mode: 'edit', item });
+});
+
+enableTilt($('grid'), '.cover-wrap');
 
 // ---------------------------------------------------------------------------
 // Navigation, filtres, recherche, tri
@@ -360,10 +424,11 @@ $('statusToggle').addEventListener('click', e => {
 $('searchInput').addEventListener('input', e => {
   state.search = e.target.value;
   $('clearSearch').hidden = !state.search;
+  renderHero();
   renderGrid();
 });
 $('clearSearch').addEventListener('click', () => {
-  state.search = ''; $('searchInput').value = ''; $('clearSearch').hidden = true; renderGrid(); $('searchInput').focus();
+  state.search = ''; $('searchInput').value = ''; $('clearSearch').hidden = true; renderHero(); renderGrid(); $('searchInput').focus();
 });
 $('sortButton').addEventListener('click', () => {
   const current = currentSort();
@@ -1131,25 +1196,55 @@ async function init() {
   registerServiceWorker();
 }
 
-let updateRequested = false, reloading = false;
+// ---------------------------------------------------------------------------
+// Mises à jour : vérifiées à l'ouverture, au retour dans l'app et toutes les 30 min.
+// ---------------------------------------------------------------------------
+export const APP_VERSION = '2.1.0';
+$('appVersion').textContent = APP_VERSION;
+let swRegistration = null;
+let updateShown = false;
+
+function newer(a, b) {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+async function checkForUpdate() {
+  if (updateShown || !/^https?:$/.test(location.protocol) || !navigator.onLine) return;
+  try {
+    const res = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const { v } = await res.json();
+    if (v && newer(v, APP_VERSION)) {
+      updateShown = true;
+      $('updateBanner').hidden = false;
+      swRegistration?.update().catch(() => {});
+    }
+  } catch {}
+}
+
+$('updateButton').addEventListener('click', async () => {
+  if (state.form && !confirm('Une fiche est en cours de saisie. Mettre à jour quand même ? (ce qui n’est pas enregistré sera perdu)')) return;
+  $('updateButton').disabled = true;
+  $('updateButton').textContent = 'Mise à jour…';
+  try { await Promise.race([swRegistration?.update(), new Promise(r => setTimeout(r, 3000))]); } catch {}
+  location.reload();
+});
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
-  navigator.serviceWorker.register('./service-worker.js').then(reg => {
-    const offer = worker => {
-      if (!navigator.serviceWorker.controller) return; // 1re installation
-      toast('Nouvelle version disponible.', { action: 'Mettre à jour', duration: 12000, onAction: () => { updateRequested = true; worker.postMessage('skipWaiting'); } });
-    };
-    if (reg.waiting) offer(reg.waiting);
-    reg.addEventListener('updatefound', () => {
-      const w = reg.installing;
-      w?.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); });
-    });
-  }).catch(error => console.warn('Service worker', error));
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    // Recharger uniquement si la mise à jour a été demandée, et jamais pendant une saisie.
-    if (!updateRequested || reloading || state.form) return;
-    reloading = true; location.reload();
-  });
+  navigator.serviceWorker.register('./service-worker.js', { updateViaCache: 'none' })
+    .then(reg => { swRegistration = reg; })
+    .catch(error => console.warn('Service worker', error));
 }
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+window.addEventListener('online', checkForUpdate);
+setInterval(checkForUpdate, 30 * 60 * 1000);
+setTimeout(checkForUpdate, 1500);
 
 init();

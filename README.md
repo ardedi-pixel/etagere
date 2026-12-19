@@ -108,13 +108,15 @@ node tests/recognize.test.mjs                       # heuristiques (sans navigat
 NODE_PATH=$(npm root -g) node tests/e2e.mjs        # bout en bout (Playwright + Chromium)
 ```
 
-La suite de bout en bout (22 tests) couvre : ajout, validation, doublons, cochage, modification, sous-catégories, import de 4 captures (lecture, propositions, recadrage), wishlist avec prix et lien collé, recherche, tri, suppression/annulation, export, restauration (y compris format du prototype), migration des anciennes données, fonctionnement hors ligne, 6 tailles d’écran (320 px à 1280 px), absence d’erreur et de violation CSP. Les captures d’écran sont écrites dans `tests/output/`.
+La suite de bout en bout (23 tests) couvre : ajout, validation, doublons, cochage, modification, sous-catégories, import de 4 captures (lecture, propositions, recadrage), wishlist avec prix et lien collé, recherche, tri, suppression/annulation, export, restauration (y compris format du prototype), migration des anciennes données, fonctionnement hors ligne, 6 tailles d’écran (320 px à 1280 px), bandeau de mise à jour, absence d’erreur et de violation CSP. Les captures d’écran sont écrites dans `tests/output/`.
 
 `tests/make_fixtures.py` génère les captures de test ; `tests/ocr-harness.html` + `tests/ocr-run.mjs` affichent le détail de la lecture d’une capture.
 
 ## 7. Modifier l’application
 
-Après toute modification des fichiers de l’app, augmente `VERSION` dans `service-worker.js`, puis republie. L’app installée affiche « Nouvelle version disponible → Mettre à jour » (jamais de rechargement pendant une saisie).
+Après toute modification, augmente le numéro de version au même endroit dans **trois fichiers** : `version.json`, `APP_VERSION` dans `js/app.js` et `VERSION` dans `service-worker.js`. Puis republie.
+
+À chaque ouverture de l’app (et à chaque retour dedans, et toutes les 30 min), elle compare sa version à `version.json` en ligne. S’il y a du nouveau, un bandeau « Nouvelle version disponible ! — Mettre à jour » apparaît : un toucher recharge l’app à jour, sans réinstallation et sans toucher aux fiches. Si une fiche est en cours de saisie, l’app demande confirmation avant. L’app charge toujours ses fichiers depuis le réseau quand il est disponible (cache seulement hors ligne) ; le moteur de lecture, lourd et immuable, reste en cache.
 
 ## Structure
 
@@ -126,6 +128,8 @@ Après toute modification des fichiers de l’app, augmente `VERSION` dans `serv
   js/images.js     décodage, recadrage, compression
   js/ocr.js        lecture de texte locale (Tesseract)
   js/recognize.js  choix du titre, de la catégorie, du prix (fonctions pures)
+  js/visuals.js    couvertures illustrées générées, illustrations, effets 3D
+  version.json     numéro de la version publiée (détection des mises à jour)
   vendor/tesseract moteur OCR + données fra/eng (licence Apache 2.0)
-  assets/          icônes
+  assets/          icônes, écrans de démarrage iPhone (assets/splash)
 ```

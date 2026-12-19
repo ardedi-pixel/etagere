@@ -1,12 +1,14 @@
-// Cache hors ligne. Incrémente VERSION à chaque modification des fichiers.
-const VERSION = 'etagere-v2.0.0';
+// Étagère — service worker.
+// À chaque nouvelle version : changer VERSION ici, APP_VERSION dans js/app.js et version.json.
+const VERSION = '2.1.0';
+const SHELL_CACHE = `etagere-shell-${VERSION}`;
+const VENDOR_CACHE = 'etagere-vendor-tesseract-7.0.0'; // fichiers immuables, conservés d'une version à l'autre
 const SHELL = [
   './', './index.html', './styles.css', './manifest.webmanifest',
-  './js/app.js', './js/db.js', './js/images.js', './js/recognize.js', './js/ocr.js',
-  './assets/icon.svg', './assets/icon-192.png', './assets/icon-512.png', './assets/apple-touch-icon.png'
+  './js/app.js', './js/db.js', './js/images.js', './js/recognize.js', './js/ocr.js', './js/visuals.js',
+  './assets/icon.svg', './assets/icon-192.png', './assets/icon-512.png', './assets/icon-maskable-512.png', './assets/apple-touch-icon.png'
 ];
-// Moteur de lecture (≈ 8 Mo) : mis en cache en arrière-plan, sans bloquer l'installation.
-const OCR = [
+const VENDOR = [
   './vendor/tesseract/tesseract.min.js', './vendor/tesseract/worker.min.js',
   './vendor/tesseract/lang/fra.traineddata.gz', './vendor/tesseract/lang/eng.traineddata.gz',
   './vendor/tesseract/core/tesseract-core-simd-lstm.wasm.js', './vendor/tesseract/core/tesseract-core-lstm.wasm.js',
@@ -15,44 +17,59 @@ const OCR = [
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
-    const cache = await caches.open(VERSION);
-    await cache.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })));
-    // Fichiers OCR : réutilise ceux de l'ancienne version s'ils existent, sinon télécharge.
-    Promise.all(OCR.map(async u => {
-      const req = new Request(u, { cache: 'reload' });
-      if (await cache.match(req)) return;
-      const old = await caches.match(req);
-      if (old) return cache.put(req, old);
-      const res = await fetch(req);
-      if (res.ok) await cache.put(req, res);
+    const shell = await caches.open(SHELL_CACHE);
+    await shell.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })));
+    // Moteur de lecture : en arrière-plan, sans bloquer l'installation.
+    const vendor = await caches.open(VENDOR_CACHE);
+    Promise.all(VENDOR.map(async u => {
+      if (await vendor.match(u)) return;
+      const res = await fetch(u, { cache: 'reload' });
+      if (res.ok) await vendor.put(u, res);
     })).catch(() => {});
   })());
+  self.skipWaiting(); // la nouvelle version prend la main tout de suite
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k.startsWith('etagere-') && k !== VERSION).map(k => caches.delete(k)));
+    await Promise.all(keys.filter(k => k.startsWith('etagere-') && k !== SHELL_CACHE && k !== VENDOR_CACHE).map(k => caches.delete(k)));
     await self.clients.claim();
   })());
 });
 
-self.addEventListener('message', event => { if (event.data === 'skipWaiting') self.skipWaiting(); });
+const timeout = (ms) => new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms));
 
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  event.respondWith((async () => {
-    const cache = await caches.open(VERSION);
-    const cached = await cache.match(req, { ignoreSearch: true });
-    if (cached) return cached;
-    try {
+  if (url.pathname.endsWith('/version.json')) return; // toujours le réseau
+
+  // Moteur OCR : cache d'abord (fichiers lourds et immuables).
+  if (url.pathname.includes('/vendor/')) {
+    event.respondWith((async () => {
+      const cache = await caches.open(VENDOR_CACHE);
+      const hit = await cache.match(req, { ignoreSearch: true });
+      if (hit) return hit;
       const res = await fetch(req);
+      if (res.ok) cache.put(req, res.clone());
+      return res;
+    })());
+    return;
+  }
+
+  // Application : réseau d'abord (toujours la dernière version), cache si hors ligne ou réseau lent.
+  event.respondWith((async () => {
+    const cache = await caches.open(SHELL_CACHE);
+    try {
+      const res = await Promise.race([fetch(req, { cache: 'no-cache' }), timeout(4000)]);
       if (res.ok && res.type === 'basic') cache.put(req, res.clone());
       return res;
     } catch (error) {
+      const hit = await cache.match(req, { ignoreSearch: true });
+      if (hit) return hit;
       if (req.mode === 'navigate') {
         const shell = await cache.match('./index.html');
         if (shell) return shell;
