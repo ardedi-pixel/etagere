@@ -52,8 +52,8 @@ Au premier lancement, l’application (≈ 16 Mo, dont 15 Mo pour le moteur de l
 
 ### Ajout par captures d’écran
 
-**＋ → Depuis des captures d’écran**, choisir une ou plusieurs images. Pour chaque capture, une fiche pré-remplie s’affiche :
-titre proposé (et autres textes repérés à toucher), catégorie proposée avec les indices qui l’expliquent, auteur/réalisateur, prix pour un produit. L’image devient l’illustration ; **Recadrer** permet de ne garder que l’affiche, la couverture ou le produit. *Enregistrer · suivante* ou *Ignorer*.
+**＋ → Importer des captures d’écran**, choisir une ou plusieurs images. Pour chaque capture, une fiche pré-remplie s’affiche :
+titre proposé (et autres textes repérés à toucher), catégorie proposée avec les indices qui l’expliquent, auteur/réalisateur, prix pour un produit. L’image devient l’illustration : un cadrage sur l’affiche ou le produit est proposé quand un bloc d’image se détache nettement du fond ; **Recadrer** permet de l’ajuster, **Image entière** de l’annuler. *Enregistrer* passe à la capture suivante, *Ignorer cette capture* la saute.
 
 **Liens** : aucun lien n’est jamais deviné. Le site visible sur la capture est signalé ; si une adresse complète est lisible, elle est seulement *proposée*. Pour le lien exact : sur la page de l’article, *Partager → Copier*, puis **Coller** dans la fiche (le lien est extrait même s’il est entouré de texte).
 
@@ -108,15 +108,15 @@ node tests/recognize.test.mjs                       # heuristiques (sans navigat
 NODE_PATH=$(npm root -g) node tests/e2e.mjs        # bout en bout (Playwright + Chromium)
 ```
 
-La suite de bout en bout (23 tests) couvre : ajout, validation, doublons, cochage, modification, sous-catégories, import de 4 captures (lecture, propositions, recadrage), wishlist avec prix et lien collé, recherche, tri, suppression/annulation, export, restauration (y compris format du prototype), migration des anciennes données, fonctionnement hors ligne, 6 tailles d’écran (320 px à 1280 px), bandeau de mise à jour, absence d’erreur et de violation CSP. Les captures d’écran sont écrites dans `tests/output/`.
+La suite de bout en bout (25 tests) couvre : ajout, validation, doublons, cochage, modification, sous-catégories, import de 4 captures (lecture, propositions, recadrage), wishlist avec prix et lien collé, recherche, tri, suppression/annulation, export, restauration (y compris format du prototype), migration des anciennes données, fonctionnement hors ligne, 6 tailles d’écran (320 px à 1280 px), bandeau de mise à jour, absence d’erreur et de violation CSP. Les captures d’écran sont écrites dans `tests/output/`.
 
 `tests/make_fixtures.py` génère les captures de test ; `tests/ocr-harness.html` + `tests/ocr-run.mjs` affichent le détail de la lecture d’une capture.
 
 ## 7. Modifier l’application
 
-Après toute modification, augmente le numéro de version au même endroit dans **trois fichiers** : `version.json`, `APP_VERSION` dans `js/app.js` et `VERSION` dans `service-worker.js`. Puis republie.
+Après une modification, augmente le numéro de version dans `VERSION` (`service-worker.js`) et `APP_VERSION` (`js/app.js`), puis republie. (`version.json` ne sert qu’aux installations de la version 2.1.0.)
 
-À chaque ouverture de l’app (et à chaque retour dedans, et toutes les 30 min), elle compare sa version à `version.json` en ligne. S’il y a du nouveau, un bandeau « Nouvelle version disponible ! — Mettre à jour » apparaît : un toucher recharge l’app à jour, sans réinstallation et sans toucher aux fiches. Si une fiche est en cours de saisie, l’app demande confirmation avant. L’app charge toujours ses fichiers depuis le réseau quand il est disponible (cache seulement hors ligne) ; le moteur de lecture, lourd et immuable, reste en cache.
+L’app s’ouvre toujours depuis l’appareil : immédiate, même sans réseau. À l’ouverture et à chaque retour dans l’app, elle cherche une nouvelle version et la télécharge en arrière-plan. Quand elle est prête, une ligne « Nouvelle version disponible — Mettre à jour » apparaît en haut de la liste. Les fiches ne sont pas touchées.
 
 ## Structure
 
@@ -128,8 +128,7 @@ Après toute modification, augmente le numéro de version au même endroit dans 
   js/images.js     décodage, recadrage, compression
   js/ocr.js        lecture de texte locale (Tesseract)
   js/recognize.js  choix du titre, de la catégorie, du prix (fonctions pures)
-  js/visuals.js    couvertures illustrées générées, illustrations, effets 3D
-  version.json     numéro de la version publiée (détection des mises à jour)
+  js/crop.js       cadrage proposé pour les captures (fonction pure)
   vendor/tesseract moteur OCR + données fra/eng (licence Apache 2.0)
   assets/          icônes, écrans de démarrage iPhone (assets/splash)
 ```

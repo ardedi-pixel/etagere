@@ -1,80 +1,73 @@
 // Étagère — service worker.
-// À chaque nouvelle version : changer VERSION ici, APP_VERSION dans js/app.js et version.json.
-const VERSION = '2.1.0';
+// Publier une version : changer VERSION ici et APP_VERSION dans js/app.js (le test vérifie l'accord).
+//
+// L'app s'ouvre toujours depuis l'appareil : instantané, même sans réseau, et jamais
+// de mélange entre deux versions. Une nouvelle version se télécharge en entier en arrière-plan,
+// puis attend que l'utilisateur touche « Mettre à jour » (ou la prochaine ouverture complète).
+const VERSION = '2.2.0';
 const SHELL_CACHE = `etagere-shell-${VERSION}`;
-const VENDOR_CACHE = 'etagere-vendor-tesseract-7.0.0'; // fichiers immuables, conservés d'une version à l'autre
+const VENDOR_CACHE = 'etagere-vendor-tesseract-7.0.0'; // immuable, conservé d'une version à l'autre
 const SHELL = [
-  './', './index.html', './styles.css', './manifest.webmanifest',
-  './js/app.js', './js/db.js', './js/images.js', './js/recognize.js', './js/ocr.js', './js/visuals.js',
-  './assets/icon.svg', './assets/icon-192.png', './assets/icon-512.png', './assets/icon-maskable-512.png', './assets/apple-touch-icon.png'
-];
-const VENDOR = [
-  './vendor/tesseract/tesseract.min.js', './vendor/tesseract/worker.min.js',
-  './vendor/tesseract/lang/fra.traineddata.gz', './vendor/tesseract/lang/eng.traineddata.gz',
-  './vendor/tesseract/core/tesseract-core-simd-lstm.wasm.js', './vendor/tesseract/core/tesseract-core-lstm.wasm.js',
-  './vendor/tesseract/core/tesseract-core-relaxedsimd-lstm.wasm.js'
+  './index.html', './styles.css', './manifest.webmanifest',
+  './js/app.js', './js/db.js', './js/images.js', './js/recognize.js', './js/ocr.js', './js/crop.js',
+  './assets/icon.svg', './assets/icon-192.png', './assets/icon-512.png', './assets/apple-touch-icon.png'
 ];
 
-self.addEventListener('install', event => {
-  event.waitUntil((async () => {
-    const shell = await caches.open(SHELL_CACHE);
-    await shell.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })));
-    // Moteur de lecture : en arrière-plan, sans bloquer l'installation.
-    const vendor = await caches.open(VENDOR_CACHE);
-    Promise.all(VENDOR.map(async u => {
-      if (await vendor.match(u)) return;
-      const res = await fetch(u, { cache: 'reload' });
-      if (res.ok) await vendor.put(u, res);
-    })).catch(() => {});
-  })());
-  self.skipWaiting(); // la nouvelle version prend la main tout de suite
-});
+// Le moteur de lecture existe en trois variantes ; ne télécharger que celle que l'appareil utilise.
+const wasm = (...tail) => { try { return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, ...tail])); } catch { return false; } };
+const relaxedSimd = () => wasm(15, 1, 13, 0, 65, 1, 253, 15, 65, 2, 253, 15, 253, 128, 2, 11);
+const simd = () => wasm(10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11);
+const vendorFiles = () => [
+  'tesseract.min.js', 'worker.min.js', 'lang/fra.traineddata.gz', 'lang/eng.traineddata.gz',
+  `core/tesseract-core-${relaxedSimd() ? 'relaxedsimd-' : simd() ? 'simd-' : ''}lstm.wasm.js`
+].map(f => `./vendor/tesseract/${f}`);
 
-self.addEventListener('activate', event => {
-  event.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k.startsWith('etagere-') && k !== SHELL_CACHE && k !== VENDOR_CACHE).map(k => caches.delete(k)));
-    await self.clients.claim();
-  })());
-});
+async function cacheShell() {
+  const cache = await caches.open(SHELL_CACHE);
+  await Promise.all(SHELL.map(async url => {
+    const res = await fetch(`${url}?v=${VERSION}`, { cache: 'reload' });
+    if (!res.ok) throw new Error(`${url} : ${res.status}`);
+    await cache.put(url, new Response(res.body, { headers: res.headers })); // sans le « ?v= » dans l'adresse
+  }));
+  // Les versions ≤ 2.1 chargeaient l'app depuis le réseau : les remplacer sans attendre.
+  const legacy = (await caches.keys()).some(k => k === 'etagere-v2.0.0' || k === 'etagere-shell-2.1.0');
+  if (legacy) await self.skipWaiting();
+}
 
-const timeout = (ms) => new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms));
+async function cacheVendor() {
+  const cache = await caches.open(VENDOR_CACHE);
+  for (const url of vendorFiles()) {
+    if (await cache.match(url)) continue;
+    const res = await fetch(url);
+    if (res.ok) await cache.put(url, res);
+  }
+}
+
+self.addEventListener('install', event => event.waitUntil(cacheShell()));
+
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  const keys = await caches.keys();
+  await Promise.all(keys.filter(k => k.startsWith('etagere-') && k !== SHELL_CACHE && k !== VENDOR_CACHE).map(k => caches.delete(k)));
+  await self.clients.claim();
+})()));
+
+self.addEventListener('message', event => {
+  if (event.data === 'skipWaiting') self.skipWaiting();
+  if (event.data === 'cacheVendor') event.waitUntil(cacheVendor().catch(() => {}));
+});
 
 self.addEventListener('fetch', event => {
   const req = event.request;
-  if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.endsWith('/version.json')) return; // toujours le réseau
-
-  // Moteur OCR : cache d'abord (fichiers lourds et immuables).
-  if (url.pathname.includes('/vendor/')) {
-    event.respondWith((async () => {
-      const cache = await caches.open(VENDOR_CACHE);
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
-      const res = await fetch(req);
-      if (res.ok) cache.put(req, res.clone());
-      return res;
-    })());
-    return;
-  }
-
-  // Application : réseau d'abord (toujours la dernière version), cache si hors ligne ou réseau lent.
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  const vendor = url.pathname.includes('/vendor/');
   event.respondWith((async () => {
-    const cache = await caches.open(SHELL_CACHE);
-    try {
-      const res = await Promise.race([fetch(req, { cache: 'no-cache' }), timeout(4000)]);
-      if (res.ok && res.type === 'basic') cache.put(req, res.clone());
-      return res;
-    } catch (error) {
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
-      if (req.mode === 'navigate') {
-        const shell = await cache.match('./index.html');
-        if (shell) return shell;
-      }
-      throw error;
-    }
+    const cache = await caches.open(vendor ? VENDOR_CACHE : SHELL_CACHE);
+    const key = req.mode === 'navigate' && !/\.\w+$/.test(url.pathname) ? './index.html' : req;
+    const hit = await cache.match(key, { ignoreSearch: true });
+    if (hit) return hit;
+    const res = await fetch(req);
+    if (vendor && res.ok) event.waitUntil(cache.put(req, res.clone()));
+    return res;
   })());
 });

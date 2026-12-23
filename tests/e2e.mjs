@@ -4,6 +4,7 @@
 import { createRequire } from 'module';
 import assert from 'assert/strict';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -38,14 +39,13 @@ const items = page => page.$$eval('#grid .card', cards => cards.map(c => ({
 const dbCount = page => page.evaluate(() => new Promise((res, rej) => {
   const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const q = r.result.transaction('items').objectStore('items').count(); q.onsuccess = () => { res(q.result); r.result.close(); }; q.onerror = rej; };
 }));
-async function waitToastGone(page) { await page.waitForFunction(() => !document.getElementById('toast').classList.contains('show'), null, { timeout: 8000 }).catch(() => {}); }
 
 const { ctx, page } = await newPage();
 await page.goto(BASE);
 await page.waitForSelector('#emptyState:not([hidden])');
 
 await test('ajout manuel d’un film, persistance après rechargement', async () => {
-  await page.click('#addButton'); await page.click('#chooseManual');
+  await page.click('#addButton');
   await page.fill('#itemName', 'Dune : deuxième partie');
   await page.fill('#itemCreator', 'Denis Villeneuve');
   await page.click('#saveButton');
@@ -58,7 +58,7 @@ await test('ajout manuel d’un film, persistance après rechargement', async ()
 });
 
 await test('titre obligatoire et lien invalide refusés', async () => {
-  await page.click('#addButton'); await page.click('#chooseManual');
+  await page.click('#addButton');
   await page.click('#saveButton');
   assert.match(await page.textContent('#formError'), /titre/);
   await page.fill('#itemName', 'Test lien');
@@ -73,7 +73,7 @@ await test('titre obligatoire et lien invalide refusés', async () => {
 });
 
 await test('doublon signalé avant enregistrement', async () => {
-  await page.click('#addButton'); await page.click('#chooseManual');
+  await page.click('#addButton');
   await page.fill('#itemName', 'dune : DEUXIEME partie');
   await page.click('#saveButton');
   assert.match(await page.textContent('#formError'), /déjà dans ta watchlist/);
@@ -81,19 +81,25 @@ await test('doublon signalé avant enregistrement', async () => {
   assert.equal(await dbCount(page), 2);
 });
 
-await test('cocher « terminé », filtre Terminés, annulation', async () => {
-  await waitToastGone(page);
-  const card = page.locator('.card', { hasText: 'Dune' });
-  await card.locator('.check-btn').click();
-  await page.waitForFunction(() => ![...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('Dune')));
+await test('cocher « terminé » : annulable d’un second toucher, puis change de liste', async () => {
+  const check = page.locator('.card', { hasText: 'Dune' }).locator('.check-btn');
+  const gone = () => page.waitForFunction(() => ![...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('Dune')), null, { timeout: 4000 });
+  await check.click();
+  await page.waitForSelector('.card.done');
+  assert.match(await page.textContent('[data-status="done"]'), /1/, 'compteur mis à jour tout de suite');
+  await check.click(); // annule
+  await page.waitForFunction(() => !document.querySelector('.card.done'));
+  await page.waitForTimeout(1800);
+  assert.ok((await items(page)).some(i => i.title.includes('Dune')), 'toujours dans la liste');
+  await check.click();
+  await gone();
   await page.click('#statusToggle [data-status="done"]');
-  let list = await items(page);
+  const list = await items(page);
   assert.equal(list.length, 1); assert.ok(list[0].done);
-  await page.click('#toastAction'); // Annuler
-  await page.waitForFunction(() => document.querySelectorAll('#grid .card').length === 0);
+  assert.equal(await page.isVisible('#toast'), false, 'aucun message affiché');
+  await check.click();
+  await gone();
   await page.click('#statusToggle [data-status="todo"]');
-  list = await items(page);
-  assert.ok(list.some(i => i.title.includes('Dune') && !i.done));
 });
 
 await test('modifier : film → livre de philosophie, filtre par sous-catégorie', async () => {
@@ -110,8 +116,7 @@ await test('modifier : film → livre de philosophie, filtre par sous-catégorie
   await page.click('#bookChips [data-cat="philosophie"]');
   let list = await items(page);
   assert.equal(list.length, 1); assert.equal(list[0].cat, 'Livre · Philosophie');
-  await page.click('#bookChips [data-cat="roman"]');
-  assert.equal((await items(page)).length, 0);
+  assert.equal(await page.isVisible('#bookChips [data-cat="roman"]'), false, 'catégories inutilisées masquées');
   await page.click('#typeSegments [data-type="all"]');
 });
 
@@ -120,14 +125,17 @@ await test('import de 4 captures : lecture locale, propositions, recadrage, enre
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#chooseCaptures')]);
   await chooser.setFiles([fx('film.png'), fx('book.png'), fx('manga.png'), fx('blank.jpg')]);
   await page.waitForSelector('#itemSheet[open]');
-  assert.equal(await page.textContent('#queueInfo'), 'Capture 1 sur 4');
+  assert.equal(await page.textContent('#queueInfo'), '1 sur 4');
 
   // 1. Film
   await page.waitForSelector('#analysis.done', { timeout: 60000 });
   assert.equal(await page.inputValue('#itemName'), 'Interstellar');
   assert.equal(await page.inputValue('#itemCreator'), 'Christopher Nolan');
   assert.equal(await page.getAttribute('#typeSwitch [data-type="film"]', 'aria-checked'), 'true');
-  assert.match(await page.textContent('#categoryHint'), /Film/);
+  assert.match(await page.textContent('#categoryHint'), /Proposé d’après/);
+  // Cadrage proposé : l'affiche seule (lignes 160 à 1600 sur 2556)
+  const auto = await page.$eval('#cropBox', b => [b.style.left, b.style.top, b.style.width, b.style.height].map(parseFloat));
+  [0, 6.3, 100, 56.3].forEach((v, i) => assert.ok(Math.abs(auto[i] - v) < 2, 'cadrage proposé ' + auto));
   // Recadrage : tracer une zone sur la partie affiche
   await page.click('#cropButton');
   const drag = async (sel, fx, fy) => {
@@ -146,7 +154,7 @@ await test('import de 4 captures : lecture locale, propositions, recadrage, enre
   await page.click('#saveButton');
 
   // 2. Livre
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === 'Capture 2 sur 4');
+  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '2 sur 4');
   await page.waitForSelector('#analysis.done', { timeout: 60000 });
   assert.equal(await page.inputValue('#itemName'), 'Ainsi Parlait Zarathoustra');
   assert.equal(await page.inputValue('#itemCreator'), 'Friedrich Nietzsche');
@@ -156,7 +164,7 @@ await test('import de 4 captures : lecture locale, propositions, recadrage, enre
   await page.click('#saveButton');
 
   // 3. Manga : on choisit un autre texte repéré, puis on corrige
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === 'Capture 3 sur 4');
+  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '3 sur 4');
   await page.waitForSelector('#analysis.done', { timeout: 60000 });
   assert.equal(await page.inputValue('#itemName'), 'One Piece');
   assert.equal(await page.getAttribute('#bookCatChips [data-cat="manga"]', 'aria-checked'), 'true');
@@ -164,7 +172,7 @@ await test('import de 4 captures : lecture locale, propositions, recadrage, enre
   await page.click('#saveButton');
 
   // 4. Photo sans texte : aucun titre inventé, on ignore
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === 'Capture 4 sur 4');
+  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '4 sur 4');
   await page.waitForFunction(() => document.getElementById('analysis').classList.contains('done'), null, { timeout: 60000 });
   assert.equal(await page.inputValue('#itemName'), '');
   assert.match(await page.textContent('#analysisStatusText'), /Aucun texte lisible/);
@@ -207,7 +215,7 @@ await test('wishlist : capture produit, prix détecté, lien jamais inventé, li
   const list = await items(page);
   assert.equal(list.length, 1);
   assert.equal(list[0].link, 'https://www.amazon.fr/dp/B09XS7JWHH?ref=abc');
-  assert.match(list[0].sub, /349,99 €.*amazon\.fr/);
+  assert.match(list[0].sub, /349,99 €/); assert.match(await page.textContent('.link-badge'), /amazon\.fr/);
   assert.match(await page.textContent('#summary'), /349,99/);
   await page.screenshot({ path: path.join(OUT, 'wishlist.png') });
   await page.click('.tab[data-space="watchlist"]');
@@ -225,14 +233,12 @@ await test('recherche insensible aux accents et à la casse', async () => {
 });
 
 await test('tri A → Z', async () => {
-  await page.click('#sortButton');
-  await page.click('[data-sort="az"]');
+  await page.selectOption('#sortSelect', 'az');
   const titles = (await items(page)).map(i => i.title);
   assert.deepEqual(titles, [...titles].sort((a, b) => a.localeCompare(b, 'fr', { sensitivity: 'base' })));
 });
 
 await test('suppression avec annulation', async () => {
-  await waitToastGone(page);
   await page.locator('.card', { hasText: 'One Piece' }).locator('.card-main').first().click();
   await page.click('#deleteButton');
   await page.waitForFunction(() => ![...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('One Piece')));
@@ -246,7 +252,7 @@ let backupPath;
 await test('export de la sauvegarde complète (images incluses)', async () => {
   await page.click('#dataButton');
   await page.waitForSelector('#dataSheet[open]');
-  assert.match(await page.textContent('#statsGrid'), /à découvrir/);
+  assert.match(await page.textContent('#statsList'), /Livres/);
   const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#exportButton')]);
   backupPath = path.join(OUT, dl.suggestedFilename());
   await dl.saveAs(backupPath);
@@ -265,11 +271,11 @@ await test('restauration sur un appareil vierge, puis restauration idempotente',
   await fresh.page.waitForSelector('#emptyState:not([hidden])');
   await fresh.page.click('#dataButton');
   await fresh.page.setInputFiles('#restoreInput', backupPath);
-  await fresh.page.waitForFunction(() => /Restauration/.test(document.getElementById('toastText').textContent));
-  assert.match(await fresh.page.textContent('#toastText'), /6 ajoutée/);
+  await fresh.page.waitForFunction(() => /ajoutée/.test(document.getElementById('dataMessage').textContent));
+  assert.match(await fresh.page.textContent('#dataMessage'), /6 fiches ajoutées/);
   assert.equal(await dbCount(fresh.page), 6);
   await fresh.page.setInputFiles('#restoreInput', backupPath);
-  await fresh.page.waitForFunction(() => /6 déjà à jour/.test(document.getElementById('toastText').textContent));
+  await fresh.page.waitForFunction(() => /Tout était déjà là/.test(document.getElementById('dataMessage').textContent));
   await fresh.page.click('#dataSheet [data-close]');
   const list = await items(fresh.page);
   assert.ok(list.filter(i => i.img).length >= 3);
@@ -288,8 +294,8 @@ await test('restauration d’une sauvegarde du prototype (format v1)', async () 
   const file = path.join(OUT, 'v1.json'); fs.writeFileSync(file, JSON.stringify(v1));
   await fresh.page.click('#dataButton');
   await fresh.page.setInputFiles('#restoreInput', file);
-  await fresh.page.waitForFunction(() => /Restauration/.test(document.getElementById('toastText').textContent));
-  assert.match(await fresh.page.textContent('#toastText'), /2 ajoutée.*1 ignorée/);
+  await fresh.page.waitForFunction(() => /ajoutée/.test(document.getElementById('dataMessage').textContent));
+  assert.match(await fresh.page.textContent('#dataMessage'), /2 fiches ajoutées, 1 entrée illisible/);
   await fresh.page.click('#dataSheet [data-close]');
   const list = await items(fresh.page);
   assert.equal(list.length, 1); assert.equal(list[0].cat, 'Livre · Science-fiction'); assert.ok(list[0].img);
@@ -324,11 +330,9 @@ await test('hors ligne : l’app et la lecture des captures fonctionnent sans r�
   await fresh.page.evaluate(() => navigator.serviceWorker.ready);
   await fresh.page.reload();
   // Laisser le service worker mettre en cache le moteur OCR.
-  await fresh.page.waitForFunction(async () => {
-    let n = 0;
-    for (const k of await caches.keys()) n += (await (await caches.open(k)).keys()).length;
-    return n >= 22;
-  }, null, { timeout: 30000, polling: 500 });
+  const cached = () => fresh.page.evaluate(async () => (await (await caches.open('etagere-vendor-tesseract-7.0.0')).keys()).length);
+  for (let i = 0; i < 60 && await cached() < 5; i++) await fresh.page.waitForTimeout(500);
+  assert.equal(await cached(), 5);
   await fresh.ctx.setOffline(true);
   await fresh.page.reload();
   await fresh.page.waitForSelector('#emptyState:not([hidden])');
@@ -340,21 +344,70 @@ await test('hors ligne : l’app et la lecture des captures fonctionnent sans r�
   await fresh.ctx.close();
 });
 
-await test('mise à jour : bandeau « Mettre à jour » quand une nouvelle version est publiée', async () => {
+await test('erreur visible dans la fiche ouverte, saisie conservée à l’import, lien ouvrable', async () => {
+  await page.click('#addButton');
+  await page.fill('#itemNotes', 'conseillé par Léa');
+  await page.setInputFiles('#captureInput', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  assert.match(await page.textContent('#formError'), /fichiers image/);
+  await page.setInputFiles('#captureInput', [fx('blank.jpg')]);
+  await page.waitForSelector('#skipButton:not([hidden])');
+  assert.equal(await page.inputValue('#itemNotes'), 'conseillé par Léa');
+  assert.equal(await page.isVisible('#openUrl'), false);
+  await page.fill('#itemUrl', 'exemple.com/x');
+  assert.equal(await page.getAttribute('#openUrl', 'href'), 'https://exemple.com/x');
+  await page.click('#cancelForm');
+});
+
+await test('connexion à la base coupée (iOS, retour d’arrière-plan) : l’enregistrement aboutit', async () => {
+  const fresh = await newPage();
+  await fresh.page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (...a) { const r = open.apply(this, a); r.addEventListener('success', () => { window.__db = r.result; }); return r; };
+  });
+  await fresh.page.goto(BASE);
+  await fresh.page.waitForSelector('#emptyState:not([hidden])');
+  await fresh.page.evaluate(() => window.__db.close());
+  await fresh.page.click('#addButton');
+  await fresh.page.fill('#itemName', 'Survit');
+  await fresh.page.click('#saveButton');
+  await fresh.page.waitForSelector('#itemSheet', { state: 'hidden' });
+  assert.equal(await dbCount(fresh.page), 1);
+  await fresh.ctx.close();
+});
+
+await test('mise à jour : proposée quand elle est prête, appliquée en un toucher, fiches intactes', async () => {
+  // Serveur à part, dont on change la version publiée pendant le test.
+  const root = path.join(here, '..');
+  let version = null;
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+  const server = http.createServer((req, res) => {
+    const name = decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/\/$/, '/index.html');
+    try {
+      let body = fs.readFileSync(path.join(root, name));
+      if (version && /service-worker\.js|app\.js/.test(name)) body = String(body).replace(/((?:APP_)?VERSION = ')[^']+/, `$1${version}`);
+      res.writeHead(200, { 'content-type': types[path.extname(name)] || 'application/octet-stream' }); res.end(body);
+    } catch { res.writeHead(404); res.end(); }
+  }).listen(0);
+  await new Promise(r => server.once('listening', r));
   const fresh = await newPage();
   try {
-    await fresh.page.goto(BASE);
-    await fresh.page.waitForTimeout(2500);
-    assert.equal(await fresh.page.isVisible('#updateBanner'), false, 'pas de bandeau sans nouvelle version');
-    await fresh.page.route('**/version.json*', r => r.fulfill({ contentType: 'application/json', body: '{"v":"99.0.0"}' }));
-    // Retour dans l'app (comme en la rouvrant depuis l'écran d'accueil)
-    await fresh.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    await fresh.page.waitForSelector('#updateBanner:not([hidden])', { timeout: 5000 });
-    await fresh.page.waitForTimeout(1000); // fin de l'animation d'arrivée
-    const box = await fresh.page.locator('#updateButton').boundingBox();
-    assert.ok(box.height >= 44 && box.y >= 0, 'bouton visible et assez grand');
-    await Promise.all([fresh.page.waitForEvent('load', { timeout: 10000 }), fresh.page.click('#updateButton')]);
-  } finally { await fresh.ctx.close(); }
+    const p = fresh.page;
+    await p.goto(`http://localhost:${server.address().port}/`);
+    await p.waitForFunction(() => navigator.serviceWorker.controller);
+    await p.click('#addButton'); await p.fill('#itemName', 'Avant mise à jour'); await p.click('#saveButton');
+    await p.waitForSelector('#grid .card');
+    assert.equal(await p.isVisible('#updateRow'), false);
+    const before = await p.textContent('#appVersion');
+    assert.equal(before, /VERSION = '([^']+)/.exec(fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8'))[1], 'app.js et service-worker.js : même version');
+    version = '99.0.0';
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // retour dans l'app
+    await p.waitForSelector('#updateRow:not([hidden])', { timeout: 10000 });
+    await p.screenshot({ path: path.join(OUT, 'update.png') });
+    await Promise.all([p.waitForEvent('load'), p.click('#updateButton')]);
+    await p.waitForFunction(() => document.getElementById('appVersion').textContent === '99.0.0');
+    assert.equal((await items(p))[0].title, 'Avant mise à jour');
+    assert.equal(await p.isVisible('#updateRow'), false);
+  } finally { await fresh.ctx.close(); server.close(); }
 });
 
 // Tailles d'écran : pas de débordement horizontal, captures pour contrôle visuel.

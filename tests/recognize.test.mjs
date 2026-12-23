@@ -1,5 +1,6 @@
 // Tests unitaires des heuristiques (sans navigateur) : node tests/recognize.test.mjs
 import assert from 'assert/strict';
+import { suggestCrop } from '../js/crop.js';
 import { analyze, parsePrice, tidyTitle, priceToNumber } from '../js/recognize.js';
 
 let n = 0;
@@ -57,5 +58,26 @@ t('bruit sans texte : aucune proposition', () => {
 t('aucun indice : catégorie par défaut et confiance faible', () => {
   const r = analyze(ocr([['Parasite', 80, 500]]));
   assert.equal(r.type, 'film'); assert.equal(r.confidence, 'faible'); assert.equal(r.title, 'Parasite');
+});
+// Capture simulée 180×390 : fond uni + rectangles [x, y, l, h, (x, y) => couleur]
+const shot = (bg, rects, W = 180, H = 390) => {
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, c) => data.set([...c, 255], (y * W + x) * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) set(x, y, bg);
+  for (const [rx, ry, w, h, f] of rects) for (let y = ry; y < ry + h; y++) for (let x = rx; x < rx + w; x++) set(x, y, f(x, y));
+  return { data, width: W, height: H };
+};
+const photo = (x, y) => [60 + (x * 7 + y * 3) % 160, 40 + (x * 5) % 120, 90 + (y * 11) % 150];
+const text = [20, 340, 100, 4, x => x % 3 ? [230, 230, 230] : [10, 10, 10]];
+
+t('cadrage : affiche posée sur fond uni', () => {
+  const c = suggestCrop(shot([10, 10, 10], [[40, 80, 100, 150, photo], [10, 260, 160, 22, () => [255, 255, 255]], text]));
+  assert.ok(Math.abs(c.x * 180 - 41) < 1 && Math.abs(c.y * 390 - 81) < 1 && Math.abs(c.w * 180 - 98) < 1 && Math.abs(c.h * 390 - 148) < 1, JSON.stringify(c));
+});
+t('cadrage : aucune proposition dans le doute', () => {
+  assert.equal(suggestCrop(shot([10, 10, 10], [text])), null, 'texte seul');
+  assert.equal(suggestCrop(shot([10, 10, 10], [[10, 200, 160, 30, () => [255, 255, 255]]])), null, 'bouton');
+  assert.equal(suggestCrop(shot([0, 0, 0], [[0, 0, 180, 390, photo]])), null, 'photo plein écran');
+  assert.equal(suggestCrop(shot([10, 10, 10], [[40, 40, 100, 100, photo]], 180, 200)), null, 'pas une capture de téléphone');
 });
 console.log(`\n${n} tests unitaires réussis`);

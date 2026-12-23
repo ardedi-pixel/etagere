@@ -18,7 +18,8 @@ export function openDatabase() {
     request.onsuccess = () => {
       db = request.result;
       // Si une autre version de l'app s'ouvre (mise à jour), on libère la base.
-      db.onversionchange = () => { db.close(); db = null; };
+      db.onversionchange = () => { db?.close(); db = null; };
+      db.onclose = () => { db = null; };
       resolve(db);
     };
     request.onerror = () => reject(request.error);
@@ -26,20 +27,40 @@ export function openDatabase() {
   });
 }
 
-async function ensureDb() { if (!db) await openDatabase(); return db; }
+let opening = null;
+function ensureDb() {
+  if (db) return Promise.resolve(db);
+  opening ||= openDatabase().finally(() => { opening = null; });
+  return opening;
+}
 
-function transaction(mode, work) {
-  return ensureDb().then(d => new Promise((resolve, reject) => {
-    let result;
-    let tx;
+// iOS coupe parfois la connexion quand l'app passe en arrière-plan : on rouvre et on réessaie une fois.
+// (Sans risque de doublon : chaque écriture remplace la fiche de même identifiant.)
+const connectionLost = error => ['InvalidStateError', 'UnknownError'].includes(error?.name);
+async function transaction(mode, work) {
+  try { return await runTransaction(await ensureDb(), mode, work); }
+  catch (error) {
+    if (!connectionLost(error)) throw error;
+    try { db?.close(); } catch {}
+    db = null;
+    return runTransaction(await ensureDb(), mode, work);
+  }
+}
+
+function runTransaction(d, mode, work) {
+  return new Promise((resolve, reject) => {
+    let result, tx;
     try { tx = d.transaction(STORE, mode, { durability: 'strict' }); }
-    catch { tx = d.transaction(STORE, mode); }
+    catch (error) {
+      if (connectionLost(error)) { reject(error); return; }
+      try { tx = d.transaction(STORE, mode); } catch (e) { reject(e); return; }
+    }
     const store = tx.objectStore(STORE);
-    try { result = work(store); } catch (error) { tx.abort(); reject(error); return; }
     tx.oncomplete = () => resolve(result instanceof IDBRequest ? result.result : result);
     tx.onerror = () => reject(friendlyError(tx.error));
     tx.onabort = () => reject(friendlyError(tx.error || new Error('Écriture annulée')));
-  }));
+    try { result = work(store); } catch (error) { reject(error); try { tx.abort(); } catch {} }
+  });
 }
 
 function friendlyError(error) {

@@ -6,7 +6,7 @@
   <!-- Aucune connexion vers l'extérieur n'est autorisée : tout reste sur l'appareil. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#0b0b12">
+  <meta name="theme-color" content="#121213">
   <meta name="color-scheme" content="dark">
   <meta name="description" content="Watchlist et wishlist personnelles, enregistrées uniquement sur cet appareil.">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -33,81 +33,59 @@
   <link rel="apple-touch-startup-image" media="screen and (device-width: 320px) and (device-height: 568px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="assets/splash/splash-640x1136.png">
 </head>
 <body>
-  <div class="aurora" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span></div>
-  <div class="app" id="app">
+  <div class="app">
     <header class="appbar">
       <div class="appbar-inner">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="brand-name">Étagère</span>
-        </div>
-        <button class="icon-btn" id="dataButton" type="button" aria-label="Mes données, sauvegarde et statistiques">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg>
+        <h1 id="spaceTitle">Watchlist</h1>
+        <span class="summary" id="summary"></span>
+        <button class="icon-btn" id="dataButton" type="button" aria-label="Sauvegarde et informations">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
           <span class="dot" id="dataDot" hidden></span>
         </button>
       </div>
     </header>
 
     <main class="content">
-      <div class="banner" id="installBanner" hidden>
-        <p>Pour l’utiliser comme une app : touche <b>Partager</b> puis <b>« Sur l’écran d’accueil »</b>. Ajoute ensuite tes fiches depuis l’icône : l’app installée a son propre stockage, séparé de Safari.</p>
-        <div class="banner-actions"><button type="button" class="pill-btn" id="installOk">Compris</button></div>
-      </div>
-      <div class="banner" id="backupBanner" hidden>
-        <p id="backupBannerText">Pense à sauvegarder ta collection.</p>
-        <div class="banner-actions">
-          <button type="button" class="link-btn" id="backupLater">Plus tard</button>
-          <button type="button" class="pill-btn" id="backupNow">Sauvegarder</button>
-        </div>
+      <div class="update-row" id="updateRow" role="status" hidden>
+        <span>Nouvelle version disponible</span>
+        <button type="button" id="updateButton">Mettre à jour</button>
       </div>
 
-      <div class="page-head">
-        <h1 class="page-title" id="spaceTitle" data-text="Watchlist">Watchlist</h1>
-        <p class="summary" id="summary"></p>
-      </div>
-
-      <section class="hero" id="hero" aria-label="Ajouts récents" hidden>
-        <div class="hero-ambient" id="heroAmbient" aria-hidden="true"></div>
-        <div class="hero-head"><span class="hero-kicker">À la une</span><span class="hero-hint">Fais défiler</span></div>
-        <div class="flow" id="flow"></div>
-        <div class="hero-caption" aria-live="polite"><span class="hero-cat" id="heroCat"></span><strong id="heroTitle"></strong></div>
-      </section>
-
-      <div class="segments" id="typeSegments" role="tablist" aria-label="Type d’œuvre">
-        <button type="button" role="tab" data-type="all">Tout</button>
-        <button type="button" role="tab" data-type="film">Films</button>
-        <button type="button" role="tab" data-type="series">Séries</button>
-        <button type="button" role="tab" data-type="book">Livres</button>
-      </div>
-      <div class="chips scroll-x" id="bookChips" aria-label="Catégorie de livre" hidden></div>
-
-      <div class="toolbar">
+      <div class="controls" id="controls">
         <label class="search">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <input id="searchInput" type="search" placeholder="Rechercher" autocomplete="off" autocorrect="off" enterkeyhint="search" aria-label="Rechercher">
           <button type="button" class="clear-btn" id="clearSearch" aria-label="Effacer la recherche" hidden>×</button>
         </label>
-        <button class="icon-btn boxed" id="sortButton" type="button" aria-label="Trier">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4"/></svg>
-        </button>
-      </div>
 
-      <div class="status-row">
-        <div class="status-toggle" id="statusToggle" role="radiogroup" aria-label="Statut">
-          <button type="button" data-status="todo">À découvrir</button>
-          <button type="button" data-status="done">Terminés</button>
-          <button type="button" data-status="all">Tout</button>
+        <div class="segments" id="typeSegments" role="group" aria-label="Type d’œuvre">
+          <button type="button" data-type="all">Tout</button>
+          <button type="button" data-type="film">Films</button>
+          <button type="button" data-type="series">Séries</button>
+          <button type="button" data-type="book">Livres</button>
         </div>
-        <span class="count" id="resultCount"></span>
+        <div class="chips scroll-x" id="bookChips" role="group" aria-label="Catégorie de livre" hidden></div>
+
+        <div class="status-row">
+          <div class="status-toggle" id="statusToggle" role="group" aria-label="Statut">
+            <button type="button" data-status="todo"></button>
+            <button type="button" data-status="done"></button>
+            <button type="button" data-status="all"></button>
+          </div>
+          <label class="sort">
+            <select id="sortSelect" aria-label="Trier"></select>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg>
+          </label>
+        </div>
       </div>
 
-      <div class="grid" id="grid" aria-live="polite"></div>
+      <div class="grid" id="grid"></div>
 
       <div class="empty" id="emptyState" hidden>
-        <div class="empty-illus" id="emptyIllus" aria-hidden="true"></div>
-        <h2 id="emptyTitle">Rien ici pour l’instant</h2>
-        <p id="emptyText">Ajoute une capture d’écran ou saisis un titre.</p>
-        <button type="button" class="pill-btn" id="emptyAdd">Ajouter</button>
+        <h2 id="emptyTitle"></h2>
+        <p id="emptyText"></p>
+        <button type="button" class="primary-btn" id="emptyAdd">Ajouter</button>
+        <p class="install-hint" id="installHint" hidden>Pour installer l’app : Partager, puis « Sur l’écran d’accueil ». Ajoute tes fiches depuis l’icône : l’app installée ne partage pas ses données avec Safari.</p>
       </div>
     </main>
 
@@ -128,33 +106,22 @@
 
   <input type="file" id="captureInput" accept="image/*" multiple hidden>
 
-  <!-- Choix du mode d'ajout -->
-  <dialog class="sheet small" id="addSheet" aria-labelledby="addSheetTitle">
-    <div class="sheet-grab" aria-hidden="true"></div>
-    <div class="sheet-body">
-      <h2 class="sheet-heading" id="addSheetTitle">Ajouter à la <span id="addSpaceName">watchlist</span></h2>
-      <button type="button" class="choice" id="chooseCaptures">
-        <span class="choice-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-8 9"/></svg></span>
-        <span><strong>Depuis des captures d’écran</strong><small>Une ou plusieurs images de ta galerie. Le texte est lu sur l’appareil.</small></span>
-      </button>
-      <button type="button" class="choice" id="chooseManual">
-        <span class="choice-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg></span>
-        <span><strong>Saisie manuelle</strong><small>Titre, catégorie, lien, image…</small></span>
-      </button>
-      <button type="button" class="sheet-cancel" data-close>Annuler</button>
-    </div>
-  </dialog>
-
   <!-- Fiche : ajout, modification, vérification d'une capture -->
   <dialog class="sheet" id="itemSheet" aria-labelledby="formTitle">
     <form id="itemForm" class="sheet-form" novalidate autocomplete="off">
       <header class="sheet-head">
-        <button type="button" class="link-btn" id="cancelForm">Annuler</button>
-        <div class="sheet-title"><strong id="formTitle">Nouvel ajout</strong><small id="queueInfo" hidden></small></div>
-        <span class="head-spacer" aria-hidden="true"></span>
+        <button type="button" class="text-btn" id="cancelForm">Annuler</button>
+        <div class="sheet-title"><strong id="formTitle">Ajouter</strong><small id="queueInfo" hidden></small></div>
+        <button type="submit" class="text-btn strong" id="saveButton">Enregistrer</button>
       </header>
+      <p class="form-error" id="formError" role="alert"></p>
 
       <div class="sheet-scroll" id="formScroll">
+        <button type="button" class="import-btn" id="chooseCaptures">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-8 9"/></svg>
+          <span><strong>Importer des captures d’écran</strong><small>Une ou plusieurs. Le texte est lu sur l’appareil.</small></span>
+        </button>
+
         <section class="media" id="mediaSection">
           <div class="media-stage-wrap">
             <div class="media-stage" id="mediaStage" hidden>
@@ -164,38 +131,35 @@
                 <span class="handle sw" data-handle="sw"></span><span class="handle se" data-handle="se"></span>
               </div>
             </div>
-            <label class="media-empty" id="mediaEmpty" for="imageInput">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-8 9"/></svg>
-              <span>Ajouter une image</span>
-            </label>
+            <label class="media-empty" id="mediaEmpty" for="imageInput">Ajouter une image</label>
           </div>
           <div class="media-actions" id="mediaActions" hidden>
-            <button type="button" class="chip-btn" id="cropButton">Recadrer</button>
-            <button type="button" class="chip-btn" id="cropReset" hidden>Image entière</button>
-            <label class="chip-btn" for="imageInput">Changer</label>
-            <button type="button" class="chip-btn danger" id="removeImage">Retirer</button>
+            <button type="button" class="text-btn" id="cropButton">Recadrer</button>
+            <button type="button" class="text-btn" id="cropReset" hidden>Image entière</button>
+            <label class="text-btn" for="imageInput">Changer</label>
+            <button type="button" class="text-btn" id="removeImage">Retirer</button>
           </div>
-          <p class="crop-help" id="cropHelp" hidden>Glisse sur l’image pour tracer la zone à garder, ou déplace les coins. Puis touche « Terminer ».</p>
+          <p class="hint center" id="cropHelp" hidden>Déplace les coins, ou trace une zone sur l’image.</p>
           <input type="file" id="imageInput" accept="image/*" hidden>
         </section>
 
-        <p class="analysis-status" id="analysis" hidden aria-live="polite"><span class="spinner" aria-hidden="true"></span><span id="analysisStatusText">Lecture du texte sur l’appareil…</span></p>
+        <p class="analysis-status" id="analysis" hidden aria-live="polite"><span class="spinner" aria-hidden="true"></span><span id="analysisStatusText"></span></p>
 
         <div class="field">
-          <label class="field-label" for="itemName">Titre <span class="req">*</span></label>
+          <label class="field-label" for="itemName">Titre</label>
           <div class="input-row">
-            <input id="itemName" maxlength="200" placeholder="Ex. Interstellar" required enterkeyhint="next">
-            <button type="button" class="paste-btn" data-paste="itemName" aria-label="Coller le titre">Coller</button>
+            <input id="itemName" maxlength="200" required enterkeyhint="done">
+            <button type="button" class="paste-btn" id="pasteName" data-paste="itemName" aria-label="Coller le titre" hidden>Coller</button>
           </div>
           <div id="titleChipsWrap" hidden>
-            <p class="mini-label">Autres textes repérés — touche pour l’utiliser</p>
-            <div class="chips wrap" id="titleChips"></div>
+            <p class="hint">Autres textes lus sur la capture</p>
+            <div class="chips scroll-x" id="titleChips"></div>
           </div>
         </div>
 
         <div class="field">
           <span class="field-label" id="typeLabel">Classer dans</span>
-          <div class="type-switch" id="typeSwitch" role="radiogroup" aria-labelledby="typeLabel">
+          <div class="segments" id="typeSwitch" role="radiogroup" aria-labelledby="typeLabel">
             <button type="button" data-type="film">Film</button>
             <button type="button" data-type="series">Série</button>
             <button type="button" data-type="book">Livre</button>
@@ -205,36 +169,37 @@
         </div>
 
         <div class="field" id="bookCatField">
-          <span class="field-label" id="bookCatLabel">Catégorie du livre</span>
+          <span class="field-label" id="bookCatLabel">Catégorie</span>
           <div class="chips wrap" id="bookCatChips" role="radiogroup" aria-labelledby="bookCatLabel"></div>
         </div>
 
         <div class="field" id="creatorField">
           <label class="field-label" for="itemCreator" id="creatorLabel">Réalisation</label>
-          <input id="itemCreator" maxlength="120" placeholder="Facultatif" enterkeyhint="next">
+          <input id="itemCreator" maxlength="120" enterkeyhint="done">
         </div>
 
         <div class="field" id="priceField">
           <label class="field-label" for="itemPrice">Prix</label>
-          <input id="itemPrice" maxlength="30" inputmode="decimal" placeholder="Facultatif — ex. 49,90 €" enterkeyhint="next">
+          <input id="itemPrice" maxlength="30" inputmode="decimal" enterkeyhint="done">
         </div>
 
         <div class="field" id="urlField">
           <label class="field-label" for="itemUrl" id="urlLabel">Lien</label>
           <div class="input-row">
-            <input id="itemUrl" type="url" inputmode="url" maxlength="2000" placeholder="https://…" autocapitalize="off" spellcheck="false" enterkeyhint="next">
-            <button type="button" class="paste-btn" data-paste="itemUrl" aria-label="Coller le lien">Coller</button>
+            <input id="itemUrl" type="url" inputmode="url" maxlength="2000" placeholder="https://" autocapitalize="off" spellcheck="false" enterkeyhint="done">
+            <button type="button" class="paste-btn" id="pasteUrl" data-paste="itemUrl" aria-label="Coller le lien">Coller</button>
+            <a class="paste-btn" id="openUrl" target="_blank" rel="noopener noreferrer" hidden>Ouvrir</a>
           </div>
-          <p class="hint" id="urlHint"></p>
+          <p class="hint" id="urlHint" hidden></p>
           <div class="url-suggestion" id="urlSuggestion" hidden>
-            <span>Adresse lue sur la capture (à vérifier) : <code id="urlSuggestionText"></code></span>
-            <button type="button" class="chip-btn" id="useUrlSuggestion">Utiliser</button>
+            <span>Adresse lue sur la capture, à vérifier : <code id="urlSuggestionText"></code></span>
+            <button type="button" class="text-btn strong" id="useUrlSuggestion">Utiliser</button>
           </div>
         </div>
 
         <div class="field">
           <label class="field-label" for="itemNotes">Note</label>
-          <textarea id="itemNotes" rows="2" maxlength="1000" placeholder="Facultatif"></textarea>
+          <textarea id="itemNotes" rows="2" maxlength="1000"></textarea>
         </div>
 
         <label class="toggle-row" id="doneRow">
@@ -242,80 +207,51 @@
           <input type="checkbox" id="itemDone" class="switch">
         </label>
 
-        <p class="form-error" id="formError" role="alert"></p>
-        <button type="button" class="delete-btn" id="deleteButton" hidden>Supprimer cette fiche</button>
+        <button type="button" class="row-btn" id="skipButton" hidden>Ignorer cette capture</button>
+        <button type="button" class="row-btn danger" id="deleteButton" hidden>Supprimer</button>
       </div>
-
-      <footer class="sheet-foot">
-        <button type="button" class="ghost-btn" id="skipButton" hidden>Ignorer</button>
-        <button type="submit" class="primary-btn" id="saveButton">Enregistrer</button>
-      </footer>
     </form>
   </dialog>
 
-  <!-- Tri -->
-  <dialog class="sheet small" id="sortSheet" aria-labelledby="sortTitle">
-    <div class="sheet-grab" aria-hidden="true"></div>
-    <div class="sheet-body">
-      <h2 class="sheet-heading" id="sortTitle">Trier</h2>
-      <div class="option-list" id="sortOptions" role="radiogroup" aria-labelledby="sortTitle"></div>
-      <button type="button" class="sheet-cancel" data-close>Fermer</button>
-    </div>
-  </dialog>
-
-  <!-- Données : statistiques, sauvegarde, confidentialité -->
+  <!-- Sauvegarde et informations -->
   <dialog class="sheet" id="dataSheet" aria-labelledby="dataTitle">
     <div class="sheet-form">
       <header class="sheet-head">
-        <span class="head-spacer" aria-hidden="true"></span>
-        <div class="sheet-title"><strong id="dataTitle">Mes données</strong></div>
-        <button type="button" class="link-btn strong" data-close>OK</button>
+        <span></span>
+        <div class="sheet-title"><strong id="dataTitle">Ma collection</strong></div>
+        <button type="button" class="text-btn strong" data-close>OK</button>
       </header>
       <div class="sheet-scroll">
         <section class="block">
-          <h3 class="block-title">Statistiques</h3>
-          <div class="stats" id="statsGrid"></div>
+          <h2 class="block-title">Sauvegarde</h2>
+          <p class="hint" id="backupStatus"></p>
+          <button type="button" class="row-btn" id="exportButton">Exporter la collection</button>
+          <label class="row-btn" for="restoreInput">Restaurer une sauvegarde</label>
+          <input type="file" id="restoreInput" accept=".json,application/json" hidden>
+          <p class="data-message" id="dataMessage" role="status"></p>
+        </section>
+
+        <section class="block">
+          <h2 class="block-title">Contenu</h2>
           <div class="stat-list" id="statsList"></div>
         </section>
 
         <section class="block">
-          <h3 class="block-title">Sauvegarde</h3>
-          <p class="block-text" id="backupStatus">Aucune sauvegarde pour l’instant.</p>
-          <button type="button" class="wide-btn" id="exportButton">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-            <span><strong>Exporter toute la collection</strong><small>Un fichier .json avec les images. Sur iPhone : « Enregistrer dans Fichiers ».</small></span>
-          </button>
-          <label class="wide-btn" for="restoreInput">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21V9M7 14l5-5 5 5M4 7V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"/></svg>
-            <span><strong>Restaurer une sauvegarde</strong><small>Fusionne le fichier avec la collection actuelle, sans rien effacer.</small></span>
-          </label>
-          <input type="file" id="restoreInput" accept=".json,application/json" hidden>
+          <h2 class="block-title">Stockage</h2>
+          <p class="hint" id="storageStatus"></p>
         </section>
 
-        <section class="block">
-          <h3 class="block-title">Stockage sur cet appareil</h3>
-          <p class="block-text" id="storageStatus">…</p>
-        </section>
-
-        <section class="block">
-          <h3 class="block-title">Confidentialité et limites</h3>
-          <ul class="info-list">
-            <li><strong>Aucun envoi.</strong> Pas de compte, pas de serveur, pas de statistiques d’usage. L’application interdit techniquement toute connexion vers un autre site.</li>
-            <li><strong>Lecture des captures.</strong> Elle repose sur une reconnaissance de texte (OCR) exécutée sur l’appareil. Ce n’est pas une reconnaissance visuelle : une affiche sans texte lisible, un titre très stylisé ou peu contrasté ne sera pas reconnu. Le titre et la catégorie proposés sont des suggestions à vérifier.</li>
-            <li><strong>Liens.</strong> Un lien n’est jamais deviné. Si une adresse est lisible sur la capture, elle t’est seulement proposée.</li>
-            <li><strong>Astuce iPhone.</strong> Si un titre n’est pas reconnu, ouvre la capture dans Photos, appuie longuement sur le texte (Texte en direct) → Copier, puis « Coller » dans la fiche.</li>
-          </ul>
-        </section>
-        <p class="version">Étagère · version <span id="appVersion"></span></p>
+        <details class="block">
+          <summary>Confidentialité et lecture des captures</summary>
+          <p class="hint">Tout reste sur cet appareil : pas de compte, pas de serveur. L’app bloque techniquement toute connexion vers un autre site.</p>
+          <p class="hint">Les captures sont analysées par lecture de texte (OCR), pas par reconnaissance visuelle. Une affiche sans texte lisible ou au titre très stylisé ne sera pas reconnue. Le titre, la catégorie et le cadrage proposés sont à vérifier.</p>
+          <p class="hint">Un lien n’est jamais deviné. Une adresse lisible sur la capture est seulement proposée.</p>
+          <p class="hint">Si un titre n’est pas reconnu : ouvre la capture dans Photos, appuie longuement sur le texte, copie-le, puis touche « Coller » dans la fiche.</p>
+        </details>
+        <p class="version">Étagère <span id="appVersion"></span></p>
       </div>
     </div>
   </dialog>
-
-  <div class="update-banner" id="updateBanner" role="status" hidden>
-    <span class="update-spark" aria-hidden="true">✦</span>
-    <p><b>Nouvelle version disponible !</b>Touche « Mettre à jour » pour en profiter. Tes fiches sont conservées.</p>
-    <button type="button" id="updateButton">Mettre à jour</button>
-  </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite">
     <span id="toastText"></span>
