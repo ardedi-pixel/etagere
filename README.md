@@ -70,11 +70,12 @@ Une vraie reconnaissance d’œuvre demanderait soit un service en ligne (incomp
 
 ## 4. Sauvegarde et restauration
 
-**Icône base de données (en haut à droite) → Mes données** :
-- **Exporter toute la collection** : un fichier `.json` contenant toutes les fiches **et les images**. Sur iPhone, choisis *Enregistrer dans Fichiers* (par exemple iCloud Drive).
-- **Restaurer une sauvegarde** : fusionne le fichier avec la collection actuelle, sans rien effacer (pour une même fiche, la version la plus récente gagne). Restaurer deux fois le même fichier ne crée pas de doublons. Les sauvegardes de l’ancien prototype sont acceptées.
-- Un **rappel** apparaît si tu n’as jamais sauvegardé ou si ta dernière sauvegarde date de plus de 7 jours avec des modifications depuis.
-- La page indique l’espace utilisé et si le navigateur garantit la conservation des données.
+**Bouton « … » (en haut à droite) → Ma collection** :
+- **Exporter la collection** : un fichier `.json` contenant toutes les fiches **et les images**. Sur iPhone, choisis *Enregistrer dans Fichiers* (par exemple iCloud Drive).
+- **Restaurer une sauvegarde** : fusionne le fichier avec la collection actuelle, sans rien effacer (pour une même fiche, la version la plus récente gagne). Restaurer deux fois le même fichier ne crée pas de doublons. Les sauvegardes du prototype sont acceptées.
+- Un **point** sur le bouton « … » signale qu’une sauvegarde serait utile (jamais faite avec 5 fiches ou plus, ou vieille de plus de 14 jours avec des modifications depuis).
+
+**Fiche en cours** : si iOS ferme l’app pendant une saisie (par exemple le temps de copier un lien dans Safari), la fiche se rouvre au retour avec ce qui était saisi et les captures restantes. Valable 24 heures ; *Annuler* l’efface.
 
 ## 5. Ce qui a changé par rapport au prototype
 
@@ -99,22 +100,22 @@ Une vraie reconnaissance d’œuvre demanderait soit un service en ligne (incomp
 - Textes agrandis (le prototype descendait à 7–8 px), champs à 16 px (plus de zoom automatique d’iOS), zones tactiles ≥ 44 px, encoche et barre d’accueil prises en compte.
 - Bug corrigé : le champ de recherche faisait déborder l’écran sur les petits iPhone.
 
-## 6. Tests
+## 6. Contrôle qualité
 
 ```bash
-# à la racine du projet
-python3 -m http.server 8123 &
-node tests/recognize.test.mjs                       # heuristiques (sans navigateur)
-NODE_PATH=$(npm root -g) node tests/e2e.mjs        # bout en bout (Playwright + Chromium)
+node tests/gate.mjs          # avant de publier
+node tests/gate.mjs --live   # après publication, sur l’adresse en ligne
 ```
 
-La suite de bout en bout (25 tests) couvre : ajout, validation, doublons, cochage, modification, sous-catégories, import de 4 captures (lecture, propositions, recadrage), wishlist avec prix et lien collé, recherche, tri, suppression/annulation, export, restauration (y compris format du prototype), migration des anciennes données, fonctionnement hors ligne, 6 tailles d’écran (320 px à 1280 px), bandeau de mise à jour, absence d’erreur et de violation CSP. Les captures d’écran sont écrites dans `tests/output/`.
+Un seul échec et la version n’est pas terminée. Sont vérifiés : code valide, version identique partout, app complète hors ligne, aucune adresse externe, règles de lecture (`recognize.test.mjs`), données et sauvegardes (`data.test.mjs`), parcours complets sur iPhone simulé et 6 tailles d’écran (`e2e.mjs`, Playwright), et le moteur de Safari (`webkit.mjs`, si `apt-get install webkit2gtk-driver xvfb`). Avec `--live`, les fichiers en ligne doivent en plus être identiques à ceux du dossier.
+
+Ce que ces contrôles ne couvrent pas : un vrai iPhone (clavier, partage de fichiers, fermeture par iOS).
 
 `tests/make_fixtures.py` génère les captures de test ; `tests/ocr-harness.html` + `tests/ocr-run.mjs` affichent le détail de la lecture d’une capture.
 
 ## 7. Modifier l’application
 
-Après une modification, augmente le numéro de version dans `VERSION` (`service-worker.js`) et `APP_VERSION` (`js/app.js`), puis republie. (`version.json` ne sert qu’aux installations de la version 2.1.0.)
+Après une modification, augmente le numéro de version dans `VERSION` (`service-worker.js`) et `APP_VERSION` (`js/app.js`) et `version.json`, lance le contrôle qualité, puis republie. Un nouveau fichier de l’app doit être ajouté à la liste `SHELL` de `service-worker.js`.
 
 L’app s’ouvre toujours depuis l’appareil : immédiate, même sans réseau. À l’ouverture et à chaque retour dans l’app, elle cherche une nouvelle version et la télécharge en arrière-plan. Quand elle est prête, une ligne « Nouvelle version disponible — Mettre à jour » apparaît en haut de la liste. Les fiches ne sont pas touchées.
 
@@ -123,7 +124,10 @@ L’app s’ouvre toujours depuis l’appareil : immédiate, même sans réseau.
 ```
 (racine)
   index.html, styles.css, manifest.webmanifest, service-worker.js
-  js/app.js        interface et logique
+  js/app.js        interface
+  js/model.js      règles des fiches : validation, recherche, tri (fonctions pures)
+  js/backup.js     fichier de sauvegarde : écriture, lecture, fusion
+  js/draft.js      fiche en cours, retrouvée si iOS ferme l’app
   js/db.js         stockage IndexedDB
   js/images.js     décodage, recadrage, compression
   js/ocr.js        lecture de texte locale (Tesseract)

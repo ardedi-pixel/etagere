@@ -9,6 +9,7 @@ const base = new URL('../vendor/tesseract/', import.meta.url).href;
 let workerPromise = null;
 let idleTimer = null;
 let progressListener = null;
+let reading = 0;
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -46,10 +47,34 @@ async function getWorker() {
 // Libère la mémoire (≈100 Mo) quand on n'en a plus besoin.
 function scheduleRelease() {
   clearTimeout(idleTimer);
+  if (reading) return;
   idleTimer = setTimeout(async () => {
     const p = workerPromise; workerPromise = null;
     try { (await p)?.terminate(); } catch {}
   }, 90_000);
+}
+
+// iOS peut couper le moteur en arrière-plan sans prévenir : la lecture ne finirait jamais.
+// Sans aucun signe de vie, on repart d'un moteur neuf, une seule fois.
+// (Compté en secondes d'activité : le temps passé en arrière-plan n'est pas retenu.)
+const SILENCE = { reading: 30, loading: 45 };
+class Stalled extends Error {}
+function watched(work, onProgress) {
+  return new Promise((resolve, reject) => {
+    let idle = 0, limit = SILENCE.loading;
+    const timer = setInterval(() => {
+      if (++idle < limit) return;
+      const dead = workerPromise; workerPromise = null;
+      dead?.then(w => w.terminate()).catch(() => {});
+      finish(reject)(new Stalled('le moteur ne répond pas'));
+    }, 1000);
+    const finish = fn => value => { clearInterval(timer); fn(value); };
+    progressListener = m => {
+      idle = 0; limit = m.status === 'recognizing text' ? SILENCE.reading : SILENCE.loading;
+      onProgress?.({ status: m.status, progress: m.progress || 0 });
+    };
+    work().then(finish(resolve), finish(reject));
+  });
 }
 
 /**
@@ -57,28 +82,37 @@ function scheduleRelease() {
  * @param {(info:{status:string, progress:number}) => void} onProgress
  */
 export async function readText(img, onProgress) {
-  progressListener = m => onProgress?.({ status: m.status, progress: m.progress || 0 });
+  reading += 1;
   try {
-    const worker = await getWorker();
-    // Tesseract lit mal les très grands caractères (titres d'affiches) :
-    // une 2e lecture à petite échelle les rend « normaux ».
-    const passes = [];
-    let width = 0, height = 0;
-    for (const maxSide of [OCR_MAX, OCR_SMALL]) {
-      const canvas = drawToCanvas(img, null, maxSide);
-      if (!width) { width = canvas.width; height = canvas.height; }
-      const scale = width / canvas.width;
-      if (passes.length && scale < 1.4) { canvas.width = canvas.height = 0; break; } // image déjà petite
-      const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
-      canvas.width = canvas.height = 0;
-      passes.push(flattenTesseract(data).map(l => ({ ...l, bbox: scaleBox(l.bbox, scale), pass: passes.length })));
+    try { return await watched(() => readPasses(img), onProgress); }
+    catch (error) {
+      if (!(error instanceof Stalled)) throw error;
+      return await watched(() => readPasses(img), onProgress);
     }
-    const lines = mergePasses(passes);
-    return { lines, width, height, text: lines.map(l => l.text).join('\n') };
   } finally {
+    reading -= 1;
     progressListener = null;
     scheduleRelease();
   }
+}
+
+async function readPasses(img) {
+  const worker = await getWorker();
+  // Tesseract lit mal les très grands caractères (titres d'affiches) :
+  // une 2e lecture à petite échelle les rend « normaux ».
+  const passes = [];
+  let width = 0, height = 0;
+  for (const maxSide of [OCR_MAX, OCR_SMALL]) {
+    const canvas = drawToCanvas(img, null, maxSide);
+    if (!width) { width = canvas.width; height = canvas.height; }
+    const scale = width / canvas.width;
+    if (passes.length && scale < 1.4) { canvas.width = canvas.height = 0; break; } // image déjà petite
+    const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
+    canvas.width = canvas.height = 0;
+    passes.push(flattenTesseract(data).map(l => ({ ...l, bbox: scaleBox(l.bbox, scale), pass: passes.length })));
+  }
+  const lines = mergePasses(passes);
+  return { lines, width, height, text: lines.map(l => l.text).join('\n') };
 }
 
 const OCR_SMALL = 800;

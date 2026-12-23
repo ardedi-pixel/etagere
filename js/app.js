@@ -1,20 +1,15 @@
 import { openDatabase, getAllItems, putItem, putItems, deleteItem, storageStatus, requestPersistence } from './db.js';
-import { loadImage, drawToCanvas, makeIllustration, imageToBlob, arrayBufferToDataUrl, dataUrlToImage } from './images.js';
-import { analyze, BOOK_CATEGORIES, fold, parsePrice, priceToNumber } from './recognize.js';
+import { loadImage, drawToCanvas, makeIllustration, imageToBlob } from './images.js';
+import { TYPES, WATCH_TYPES, extractUrl, normalizeUrl, hostOf, normalizePrice, totalPrice, sanitizeItem, categoryLabel, matchesSearch, sortItems } from './model.js';
+import { buildBackup, readBackup } from './backup.js';
+import { saveDraft, saveDraftFiles, loadDraftFiles, takeDraft, clearDraft, dropDraftText } from './draft.js';
+import { analyze, BOOK_CATEGORIES, fold } from './recognize.js';
 import { readText, warmUp } from './ocr.js';
 import { suggestCrop } from './crop.js';
 
 // ---------------------------------------------------------------------------
 // Constantes
 // ---------------------------------------------------------------------------
-const TYPES = {
-  film: { label: 'Film', done: 'Déjà vu', creator: 'Réalisation' },
-  series: { label: 'Série', done: 'Déjà vue', creator: 'Création' },
-  book: { label: 'Livre', done: 'Déjà lu', creator: 'Auteur' },
-  wishlist: { label: 'Wishlist', done: 'Déjà acheté', creator: '' }
-};
-const WATCH_TYPES = ['film', 'series', 'book'];
-const BOOK_LABELS = Object.fromEntries(BOOK_CATEGORIES.map(c => [c.value, c.label]));
 const SORTS = [
   { value: 'recent', label: 'Récents' },
   { value: 'oldest', label: 'Anciens' },
@@ -30,6 +25,7 @@ const LS = {
 };
 const MAX_FILE = 40 * 1024 * 1024;
 const DAY = 86_400_000;
+const PAGE = 60; // fiches affichées d'un coup ; la suite arrive en faisant défiler
 
 const ICONS = {
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
@@ -52,7 +48,9 @@ const state = {
   queueIndex: 0,
   queueSpace: 'watchlist',
   ocrRunning: false,
-  backupFile: null,
+  visible: [],
+  shown: PAGE,
+  backup: null,
   toastTimer: null,
   settleTimer: null
 };
@@ -73,63 +71,9 @@ const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toS
 const formatDate = ts => new Date(ts).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
 const formatMoney = n => n.toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' });
 
-export function extractUrl(text = '') {
-  const m = String(text).match(/https?:\/\/[^\s<>"']+/i);
-  return m ? m[0].replace(/[),.;!?»]+$/, '') : '';
-}
-
-// Normalise un lien saisi par l'utilisateur. Renvoie '' (vide), une URL valide, ou null (invalide).
-export function normalizeUrl(value) {
-  let v = String(value || '').trim();
-  if (!v) return '';
-  const found = extractUrl(v);
-  if (found) v = found;
-  else if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(v)) v = `https://${v}`;
-  try {
-    const url = new URL(v);
-    return ['http:', 'https:'].includes(url.protocol) && url.hostname.includes('.') ? url.href : null;
-  } catch { return null; }
-}
-
-function hostOf(url) { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } }
-
-function normalizePrice(value) {
-  const v = String(value || '').trim();
-  if (!v) return '';
-  if (/^\d+([.,]\d{1,2})?\s*(€|eur)?$/i.test(v)) return parsePrice(/€|eur/i.test(v) ? v : `${v} €`) || v;
-  return v.slice(0, 30);
-}
-
-// Valide et normalise une fiche (base locale, restauration). Renvoie null si inutilisable.
-function sanitizeItem(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const type = String(raw.type || '');
-  if (!TYPES[type]) return null;
-  const name = String(raw.name || '').trim().slice(0, 200);
-  const id = String(raw.id || '').trim().slice(0, 100);
-  if (!name || !id) return null;
-  let category = type;
-  if (type === 'book') category = BOOK_LABELS[raw.category] ? raw.category : 'autre-livre';
-  const url = normalizeUrl(raw.url) || '';
-  const createdAt = Number(raw.createdAt) > 0 ? Number(raw.createdAt) : Date.now();
-  const updatedAt = Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : createdAt;
-  let image = null;
-  if (raw.image?.data instanceof ArrayBuffer) image = { data: raw.image.data, type: String(raw.image.type || 'image/jpeg') };
-  return {
-    id, type, category, name,
-    creator: type === 'wishlist' ? '' : String(raw.creator || '').trim().slice(0, 120),
-    price: type === 'wishlist' ? String(raw.price || '').trim().slice(0, 30) : '',
-    url,
-    notes: String(raw.notes || '').trim().slice(0, 1000),
-    done: Boolean(raw.done),
-    image,
-    createdAt, updatedAt
-  };
-}
-
 function markChanged() {
   lsSet(LS.lastChange, Date.now());
-  state.backupFile = null;
+  state.backup = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -212,44 +156,20 @@ function inSpace(item) { return prefs.space === 'wishlist' ? item.type === 'wish
 
 // Fiches correspondant à l'espace, au type et à la recherche, quel que soit le statut.
 function matchingItems() {
-  const q = fold(state.search.trim());
+  const q = state.search.trim();
   return state.items.filter(item => {
     if (!inSpace(item)) return false;
     if (prefs.space === 'watchlist') {
       if (prefs.type !== 'all' && item.type !== prefs.type) return false;
       if (prefs.type === 'book' && prefs.bookCat !== 'all' && item.category !== prefs.bookCat) return false;
     }
-    if (q) {
-      const hay = fold(`${item.name} ${item.creator} ${item.notes} ${categoryLabel(item)} ${hostOf(item.url)}`);
-      if (!q.split(/\s+/).every(word => hay.includes(word))) return false;
-    }
-    return true;
+    return !q || matchesSearch(item, q);
   });
-}
-
-function sortItems(items) {
-  const byName = (a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base', numeric: true });
-  const price = i => { const n = priceToNumber(i.price); return Number.isFinite(n) && i.price ? n : null; };
-  const sorters = {
-    recent: (a, b) => b.createdAt - a.createdAt,
-    oldest: (a, b) => a.createdAt - b.createdAt,
-    az: byName,
-    za: (a, b) => byName(b, a),
-    priceAsc: (a, b) => (price(a) ?? Infinity) - (price(b) ?? Infinity) || byName(a, b),
-    priceDesc: (a, b) => (price(b) ?? -Infinity) - (price(a) ?? -Infinity) || byName(a, b)
-  };
-  return items.sort(sorters[currentSort()] || sorters.recent);
 }
 
 function currentSort() {
   const s = SORTS.find(x => x.value === prefs.sort);
   return s && (!s.wishlist || prefs.space === 'wishlist') ? s.value : 'recent';
-}
-
-function categoryLabel(item) {
-  if (item.type === 'book') return `Livre · ${BOOK_LABELS[item.category] || 'Autre'}`;
-  if (item.type === 'wishlist') return hostOf(item.url) || 'À acheter';
-  return TYPES[item.type].label;
 }
 
 function render() {
@@ -283,8 +203,6 @@ function renderBookChips() {
   const chips = [{ value: 'all', label: 'Tous' }, ...BOOK_CATEGORIES.filter(c => used.has(c.value) || c.value === prefs.bookCat)];
   $('bookChips').innerHTML = chips.map(c => `<button type="button" class="chip ${prefs.bookCat === c.value ? 'active' : ''}" aria-pressed="${prefs.bookCat === c.value}" data-cat="${c.value}">${esc(c.label)}</button>`).join('');
 }
-
-const totalPrice = items => items.reduce((sum, i) => { const n = priceToNumber(i.price); return i.price && Number.isFinite(n) ? sum + n : sum; }, 0);
 
 function renderCounts(items) {
   const watch = prefs.space === 'watchlist';
@@ -335,8 +253,12 @@ function renderGrid() {
   clearTimeout(state.settleTimer);
   const matching = matchingItems();
   renderCounts(matching);
-  const items = sortItems(matching.filter(i => prefs.status === 'all' || i.done === (prefs.status === 'done')));
-  $('grid').innerHTML = items.map(cardHtml).join('');
+  const items = state.visible = sortItems(matching.filter(i => prefs.status === 'all' || i.done === (prefs.status === 'done')), currentSort());
+  // Même liste (fiche modifiée, cochée…) : garder ce qui était affiché, donc la position. Autre liste : repartir du haut.
+  const view = JSON.stringify([prefs, state.search]);
+  if (view !== state.view) { state.view = view; state.shown = PAGE; }
+  $('grid').innerHTML = items.slice(0, state.shown).map(cardHtml).join('');
+  watchEnd();
   const empty = items.length === 0;
   $('emptyState').hidden = !empty;
   $('grid').hidden = empty;
@@ -349,6 +271,15 @@ function renderGrid() {
   $('emptyAdd').hidden = searching || anyInSpace;
   $('installHint').hidden = state.items.length > 0 || !isIOS() || isStandalone();
 }
+
+// Affiche la suite de la liste avant que l'on en atteigne la fin.
+const endObserver = new IntersectionObserver(entries => {
+  if (!entries.some(e => e.isIntersecting) || state.shown >= state.visible.length) return;
+  $('grid').insertAdjacentHTML('beforeend', state.visible.slice(state.shown, state.shown + PAGE).map(cardHtml).join(''));
+  state.shown += PAGE;
+  watchEnd();
+}, { rootMargin: '1500px' });
+function watchEnd() { endObserver.disconnect(); if (state.shown < state.visible.length) endObserver.observe($('gridEnd')); }
 
 // ---------------------------------------------------------------------------
 // Navigation, filtres, recherche, tri
@@ -785,6 +716,55 @@ function closeForm() {
   state.form = null;
   $('mediaImg').removeAttribute('src');
   closeSheet('itemSheet');
+  clearDraft();
+}
+
+// --- Brouillon : écrit quand l'app passe en arrière-plan, repris si iOS l'a fermée entre-temps ---
+function writeDraft() {
+  const f = state.form;
+  if (!f) return;
+  const touched = TRACKED.filter(k => form[k].dataset.touched);
+  const changed = touched.length || f.typeTouched || f.catTouched || form.done.checked !== Boolean(f.existing?.done);
+  if (f.mode !== 'import' && !changed) return;
+  saveDraft({
+    mode: f.mode, id: f.id, type: currentType(), category: currentBookCat(), done: form.done.checked,
+    fields: Object.fromEntries(touched.map(k => [k, form[k].value])),
+    typeTouched: f.typeTouched, catTouched: f.catTouched, cropTouched: f.cropTouched, crop: f.crop,
+    queue: f.mode === 'import' ? { index: state.queueIndex, count: state.queue.length, space: state.queueSpace } : null
+  });
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) writeDraft(); else dropDraftText(); });
+window.addEventListener('pagehide', writeDraft);
+
+async function resumeDraft() {
+  const d = takeDraft();
+  if (!d) { clearDraft(); return; }
+  if (d.mode === 'import') {
+    const files = await loadDraftFiles();
+    if (!files.length || files.length !== d.queue?.count || state.form) return;
+    state.queue = files.map(newEntry);
+    state.queueIndex = d.queue.index;
+    state.queueSpace = d.queue.space;
+    openCurrentCapture();
+    if (d.cropTouched) { state.form.cropTouched = true; state.form.crop = d.crop; drawCrop(); }
+  } else {
+    const item = d.mode === 'edit' ? state.items.find(i => i.id === d.id) : null;
+    if (d.mode === 'edit' && !item) return;
+    openForm({ mode: d.mode, item, type: d.type, category: d.category });
+  }
+  fillTyped(Object.entries(d.fields), d.typeTouched || d.catTouched ? d : null);
+  form.done.checked = d.done;
+  if (d.mode === 'import') runOcrQueue();
+}
+
+// Remet ce que l'utilisateur avait saisi ; la lecture des captures n'y touchera pas.
+function fillTyped(fields, chosen) {
+  for (const [k, value] of fields) { form[k].value = value; form[k].dataset.touched = '1'; }
+  if (chosen) {
+    state.form.typeTouched = true; state.form.catTouched = chosen.catTouched;
+    setType(chosen.type, { category: chosen.category });
+  }
+  renderUrlActions();
 }
 
 function cancelForm() {
@@ -814,15 +794,16 @@ function startQueue(files) {
   const f = state.form?.mode === 'new' ? state.form : null;
   const typed = f ? TRACKED.filter(k => form[k].dataset.touched).map(k => [k, form[k].value]) : [];
   const chosen = f?.typeTouched ? { type: currentType(), category: currentBookCat(), catTouched: f.catTouched } : null;
-  state.queue = files.map(file => ({ file, analysis: null, error: null, progress: '', crop: null }));
+  state.queue = files.map(newEntry);
   state.queueIndex = 0;
   state.queueSpace = prefs.space;
   openCurrentCapture();
-  for (const [k, value] of typed) { form[k].value = value; form[k].dataset.touched = '1'; }
-  if (chosen) { state.form.typeTouched = true; state.form.catTouched = chosen.catTouched; setType(chosen.type, { category: chosen.category }); }
-  renderUrlActions();
+  fillTyped(typed, chosen);
+  saveDraftFiles(files);
   runOcrQueue();
 }
+const newEntry = file => ({ file, analysis: null, error: null, progress: '', crop: null });
+const pending = e => !e.analysis && !e.error && state.queue.indexOf(e) >= state.queueIndex; // ni lue, ni déjà traitée
 
 function openCurrentCapture() {
   openForm({ mode: 'import', entry: state.queue[state.queueIndex], type: state.queueSpace === 'wishlist' ? 'wishlist' : 'film' });
@@ -845,7 +826,7 @@ async function runOcrQueue() {
   try {
     for (const entry of state.queue) {
       if (!state.queue.includes(entry)) break; // file annulée
-      if (entry.analysis || entry.error) continue;
+      if (!pending(entry)) continue;
       const isCurrent = () => state.form?.entry === entry;
       try {
         const img = await loadImage(entry.file);
@@ -867,7 +848,7 @@ async function runOcrQueue() {
   } finally {
     state.ocrRunning = false;
     // Des captures ont pu être ajoutées pendant la lecture.
-    if (state.queue.some(e => !e.analysis && !e.error)) runOcrQueue();
+    if (state.queue.some(pending)) runOcrQueue();
   }
 }
 
@@ -950,6 +931,7 @@ function openData() {
   renderBackupStatus();
   $('dataMessage').textContent = '';
   openSheet('dataSheet');
+  $('dataSheet').addEventListener('close', () => { state.backup = null; }, { once: true }); // libère la mémoire
   prepareBackup().catch(error => console.warn('Préparation de la sauvegarde', error));
 }
 
@@ -994,23 +976,13 @@ function backupNeeded() {
   return state.items.length >= 5;
 }
 
-async function buildBackup() {
-  const items = await getAllItems();
-  const stamp = new Date();
-  const parts = [`{"app":"etagere-personnelle","version":2,"exportedAt":${JSON.stringify(stamp.toISOString())},"count":${items.length},"items":[`];
-  items.forEach((item, i) => {
-    const { image, ...rest } = item;
-    const record = { ...rest, image: image?.data ? { type: image.type || 'image/jpeg', data: arrayBufferToDataUrl(image.data, image.type) } : null };
-    parts.push((i ? ',' : '') + JSON.stringify(record));
-  });
-  parts.push(']}');
-  const name = `etagere-sauvegarde-${stamp.toISOString().slice(0, 10)}.json`;
-  return { file: new File(parts, name, { type: 'application/json' }), count: items.length };
-}
-
-async function prepareBackup() {
-  if (!state.backupFile) state.backupFile = await buildBackup();
-  return state.backupFile;
+// Le fichier est préparé dès l'ouverture : iOS n'accepte le partage que juste après un toucher.
+function prepareBackup() {
+  if (!state.backup) {
+    const job = state.backup = { ready: false, promise: getAllItems().then(buildBackup).then(b => { job.ready = true; return b; }) };
+    job.promise.catch(() => { if (state.backup === job) state.backup = null; });
+  }
+  return state.backup.promise;
 }
 
 function markBackedUp() {
@@ -1022,8 +994,8 @@ function markBackedUp() {
 
 $('exportButton').addEventListener('click', async () => {
   try {
-    const ready = state.backupFile;
-    const backup = ready || await prepareBackup();
+    const ready = state.backup?.ready;
+    const backup = await prepareBackup();
     if (!backup.count) { notify('La collection est vide.'); return; }
     const files = [backup.file];
     if (navigator.canShare?.({ files })) {
@@ -1053,25 +1025,7 @@ $('restoreInput').addEventListener('change', async e => {
   e.target.value = '';
   if (!file) return;
   try {
-    let data;
-    try { data = JSON.parse(await file.text()); } catch { throw new Error('Ce fichier n’est pas une sauvegarde lisible.'); }
-    if (data?.app !== 'etagere-personnelle' || !Array.isArray(data.items)) throw new Error('Ce fichier n’est pas une sauvegarde d’Étagère.');
-    const existing = new Map((await getAllItems()).map(i => [i.id, i]));
-    const changes = [];
-    let added = 0, updated = 0, same = 0, invalid = 0;
-    for (const raw of data.items) {
-      try {
-        // v2 : image = { type, data: dataURL } ; v1 (prototype) : imageBlob = dataURL
-        const dataUrl = typeof raw.image?.data === 'string' ? raw.image.data : typeof raw.imageBlob === 'string' ? raw.imageBlob : null;
-        const item = sanitizeItem({ ...raw, image: null });
-        if (!item) { invalid += 1; continue; }
-        item.image = dataUrl ? dataUrlToImage(dataUrl) : null;
-        const current = existing.get(item.id);
-        if (!current) { added += 1; changes.push(item); }
-        else if ((current.updatedAt || 0) < item.updatedAt) { updated += 1; changes.push(item); }
-        else same += 1;
-      } catch { invalid += 1; }
-    }
+    const { changes, added, updated, invalid } = readBackup(await file.text(), await getAllItems());
     if (changes.length) {
       await putItems(changes); // tout ou rien
       markChanged();
@@ -1123,6 +1077,7 @@ async function init() {
     render();
     if (state.items.some(i => i.legacyBlob)) migrateLegacy();
     requestPersistence();
+    resumeDraft().catch(error => console.warn('Brouillon', error));
   } catch (error) {
     console.error(error);
     $('emptyState').hidden = false;
@@ -1137,7 +1092,7 @@ async function init() {
 // Mises à jour : vérifiées à l'ouverture et à chaque retour dans l'app. La nouvelle version
 // est téléchargée en arrière-plan ; le bouton n'apparaît que lorsqu'elle est prête.
 // ---------------------------------------------------------------------------
-export const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 $('appVersion').textContent = APP_VERSION;
 
 async function registerServiceWorker() {

@@ -27,6 +27,7 @@ const problems = [];
 async function newPage(opts = {}) {
   const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, acceptDownloads: true, ...opts });
   const page = await ctx.newPage();
+  page.setDefaultTimeout(15000);
   page.on('pageerror', e => problems.push(`pageerror: ${e.message}`));
   page.on('console', m => { if (m.type() === 'error') problems.push(`console: ${m.text()}`); });
   return { ctx, page };
@@ -408,6 +409,65 @@ await test('mise à jour : proposée quand elle est prête, appliquée en un tou
     assert.equal((await items(p))[0].title, 'Avant mise à jour');
     assert.equal(await p.isVisible('#updateRow'), false);
   } finally { await fresh.ctx.close(); server.close(); }
+});
+
+await test('app fermée par iOS pendant une saisie : fiche, captures et saisies retrouvées', async () => {
+  const { ctx, page: p } = await newPage();
+  await p.goto(BASE);
+  await p.click('#addButton');
+  await p.setInputFiles('#captureInput', [fx('film.png'), fx('book.png')]);
+  await p.waitForSelector('#analysis.done');
+  await p.click('#skipButton');
+  await p.waitForFunction(() => document.querySelector('#analysis.done') && document.getElementById('itemName').value);
+  await p.fill('#itemName', 'Mon titre'); await p.fill('#itemNotes', 'à offrir');
+  await p.reload(); // même effet qu'une fermeture : la mémoire est perdue
+  await p.waitForSelector('#itemSheet[open]');
+  assert.equal(await p.textContent('#queueInfo'), '2 sur 2');
+  await p.waitForSelector('#analysis.done', { timeout: 30000 });
+  assert.equal(await p.inputValue('#itemName'), 'Mon titre'); assert.equal(await p.inputValue('#itemNotes'), 'à offrir');
+  await p.click('#saveButton');
+  await p.waitForSelector('#itemSheet', { state: 'hidden' });
+  assert.ok((await items(p))[0].img, 'capture conservée');
+  // Modification en cours, puis fiche fermée : rien ne revient ensuite.
+  await p.click('.card-main'); await p.fill('#itemCreator', 'Quelqu’un');
+  await p.reload(); await p.waitForSelector('#itemSheet[open]');
+  assert.equal(await p.textContent('#formTitle'), 'Modifier'); assert.equal(await p.inputValue('#itemCreator'), 'Quelqu’un');
+  await p.click('#cancelForm');
+  await p.reload(); await p.waitForSelector('#grid .card'); await p.waitForTimeout(300);
+  assert.equal(await p.isVisible('#itemSheet'), false);
+  await ctx.close();
+});
+
+await test('moteur de lecture coupé en route : relancé tout seul', async () => {
+  const { ctx, page: p } = await newPage({ serviceWorkers: 'block' });
+  let calls = 0;
+  await p.route('**/worker.min.js', r => ++calls === 1 ? r.fulfill({ contentType: 'text/javascript', body: '' }) : r.continue());
+  await p.clock.install();
+  await p.goto(BASE);
+  await p.click('#addButton'); await p.setInputFiles('#captureInput', fx('film.png'));
+  await p.waitForFunction(() => window.Tesseract);
+  await p.clock.runFor(50000);
+  await p.waitForSelector('#analysis.done', { timeout: 20000 });
+  assert.equal(await p.inputValue('#itemName'), 'Interstellar'); assert.equal(calls, 2);
+  await ctx.close();
+});
+
+await test('grande collection : affichage progressif, position gardée après une modification', async () => {
+  const { ctx, page: p } = await newPage();
+  await p.goto(BASE); await p.waitForSelector('#emptyState:not([hidden])');
+  await p.evaluate(() => new Promise(res => { const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const t = r.result.transaction('items', 'readwrite'); for (let i = 1; i <= 500; i++) t.objectStore('items').put({ id: `i${i}`, type: 'film', name: `Film ${i}`, done: false, createdAt: i, updatedAt: i }); t.oncomplete = () => { r.result.close(); res(); }; }; }));
+  await p.reload(); await p.waitForSelector('#grid .card');
+  assert.ok(await p.locator('.card').count() < 200, 'pas tout d’un coup');
+  assert.match(await p.textContent('[data-status="todo"]'), /500/);
+  for (let i = 0; i < 40 && await p.locator('.card').count() < 500; i++) { await p.evaluate(() => scrollTo(0, document.body.scrollHeight)); await p.waitForTimeout(60); }
+  assert.equal(await p.locator('.card').count(), 500, 'toutes atteignables');
+  const card = p.locator('.card', { has: p.locator('.card-title', { hasText: /^Film 100$/ }) });
+  await card.scrollIntoViewIfNeeded(); const y = await p.evaluate(() => scrollY);
+  await card.locator('.card-main').click(); await p.fill('#itemName', 'Film 100 bis'); await p.click('#saveButton');
+  await p.waitForSelector('#itemSheet', { state: 'hidden' });
+  assert.ok(Math.abs(await p.evaluate(() => scrollY) - y) < 60, 'position conservée');
+  await p.fill('#searchInput', 'film 7'); assert.equal(await p.locator('.card').count(), 60);
+  await ctx.close();
 });
 
 // Tailles d'écran : pas de débordement horizontal, captures pour contrôle visuel.
