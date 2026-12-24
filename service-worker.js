@@ -4,13 +4,14 @@
 // L'app s'ouvre toujours depuis l'appareil : instantané, même sans réseau, et jamais
 // de mélange entre deux versions. Une nouvelle version se télécharge en entier en arrière-plan,
 // puis attend que l'utilisateur touche « Mettre à jour » (ou la prochaine ouverture complète).
-const VERSION = '2.3.0';
+const VERSION = '3.0.0';
 const SHELL_CACHE = `etagere-shell-${VERSION}`;
 const VENDOR_CACHE = 'etagere-vendor-tesseract-7.0.0'; // immuable, conservé d'une version à l'autre
 const SHELL = [
-  './index.html', './styles.css', './manifest.webmanifest',
-  './js/app.js', './js/db.js', './js/images.js', './js/recognize.js', './js/ocr.js', './js/crop.js',
-  './js/model.js', './js/backup.js', './js/draft.js',
+  './index.html', './styles.css', './manifest.webmanifest', './assets/fonts/bricolage.woff2',
+  './js/theme.js', './js/app.js', './js/ui.js', './js/store.js', './js/db.js', './js/model.js', './js/backup.js',
+  './js/home.js', './js/library.js', './js/detail.js', './js/form.js', './js/covers.js', './js/imports.js', './js/draft.js',
+  './js/journal.js', './js/compare.js', './js/settings.js', './js/lookup.js', './js/images.js', './js/recognize.js', './js/ocr.js', './js/crop.js',
   './assets/icon.svg', './assets/icon-192.png', './assets/icon-512.png', './assets/apple-touch-icon.png'
 ];
 

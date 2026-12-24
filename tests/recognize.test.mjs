@@ -1,7 +1,7 @@
 // Tests unitaires des heuristiques (sans navigateur) : node tests/recognize.test.mjs
 import assert from 'assert/strict';
 import { suggestCrop } from '../js/crop.js';
-import { analyze, parsePrice, tidyTitle, priceToNumber } from '../js/recognize.js';
+import { analyze, findIsbn, parsePrice, tidyTitle, priceToNumber } from '../js/recognize.js';
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log('✔', name); };
@@ -79,5 +79,14 @@ t('cadrage : aucune proposition dans le doute', () => {
   assert.equal(suggestCrop(shot([10, 10, 10], [[10, 200, 160, 30, () => [255, 255, 255]]])), null, 'bouton');
   assert.equal(suggestCrop(shot([0, 0, 0], [[0, 0, 180, 390, photo]])), null, 'photo plein écran');
   assert.equal(suggestCrop(shot([10, 10, 10], [[40, 40, 100, 100, photo]], 180, 200)), null, 'pas une capture de téléphone');
+});
+t('genre d’un film, catégorie d’un article, fiabilité du titre', () => {
+  const film = analyze(ocr([['Interstellar', 80, 300], ['Film de Christopher Nolan', 30, 420], ['2014 - 2h 49min - Science-fiction', 26, 480], ['Bande-annonce', 26, 540]]));
+  assert.equal(film.type, 'film'); assert.equal(film.category, 'Science-fiction'); assert.ok(film.titleConfidence > 60);
+  assert.equal(analyze(ocr([['Casque Bluetooth sans fil', 50, 300], ['89,00 €', 40, 420], ['Livraison gratuite', 26, 500]]), { space: 'wishlist' }).category, 'Technologie');
+});
+t('ISBN : seulement si la clé de contrôle est juste', () => {
+  assert.equal(findIsbn('ISBN 978-2-07-036002-4'), '9782070360024');
+  assert.equal(findIsbn('ISBN 978-2-07-036002-5'), ''); assert.equal(findIsbn('9782 07'), '');
 });
 console.log(`\n${n} tests unitaires réussis`);

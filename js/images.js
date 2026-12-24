@@ -55,7 +55,7 @@ export async function makeIllustration(img, crop) {
   return { data, type: 'image/jpeg', w, h };
 }
 
-export const imageToBlob = image => image?.data ? new Blob([image.data], { type: image.type || 'image/jpeg' }) : null;
+export const imageToBlob = image => (image?.data ? new Blob([image.data], { type: image.type || 'image/jpeg' }) : null);
 
 export function arrayBufferToDataUrl(buffer, type = 'image/jpeg') {
   const bytes = new Uint8Array(buffer);

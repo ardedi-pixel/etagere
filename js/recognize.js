@@ -71,6 +71,32 @@ const BOOK_RULES = {
   roman: [[/\broman\b|\bnovel\b|\bthriller\b|\bpolar\b|\bromance\b|\bprix goncourt\b|\bgoncourt\b|\brenaudot\b|\bfemina\b/, 3]]
 };
 
+// Genre d'un film ou d'une série, rayon d'un article : premier motif trouvé.
+const SCREEN_RULES = [
+  ['Science-fiction', /\bscience-?fiction\b|\bsci-?fi\b/], ['Animation', /\banimation\b|\banime\b/], ['Documentaire', /\bdocumentaire\b|\bdocumentary\b/],
+  ['Horreur', /\bhorreur\b|\bhorror\b|\bepouvante\b/], ['Policier', /\bpolicier\b|\bcrime\b/], ['Thriller', /\bthriller\b|\bsuspense\b/],
+  ['Fantastique', /\bfantastique\b|\bfantasy\b/], ['Comédie', /\bcomedie\b|\bcomedy\b/], ['Romance', /\bromance\b|\bromantique\b/],
+  ['Action', /\baction\b|\baventure\b/], ['Drame', /\bdrame\b|\bdrama\b/]
+];
+const PRODUCT_RULES = [
+  ['Technologie', /\bcasque\b|\becouteurs?\b|\bbluetooth\b|\busb\b|\bclavier\b|\bsouris\b|\becran\b|\bordinateur\b|\bsmartphone\b|\biphone\b|\bipad\b|\bchargeur\b|\bcamera\b|\bssd\b|\benceinte\b/],
+  ['Vêtements', /\bpointure\b|\bcoton\b|\bt-?shirt\b|\bpull\b|\bveste\b|\bpantalon\b|\bjean\b|\brobe\b|\bchemise\b|\bmanteau\b|\bbaskets?\b|\bsneakers?\b|\bchaussures?\b/],
+  ['Sport', /\brunning\b|\bfitness\b|\bmusculation\b|\bvelo\b|\byoga\b|\brandonnee\b|\bhalteres?\b|\bdecathlon\b/],
+  ['Maison', /\blampe\b|\bcanape\b|\btable\b|\bchaise\b|\bcoussin\b|\bcuisine\b|\blinge\b|\btapis\b|\betagere\b|\bikea\b/],
+  ['Beauté', /\bparfum\b|\bcreme\b|\bserum\b|\bmaquillage\b|\bsephora\b/],
+  ['Jeux', /\bplaystation\b|\bnintendo\b|\bxbox\b|\blego\b|\bjeu (video|de societe)\b|\bpuzzle\b/]
+];
+const firstMatch = (rules, folded) => rules.find(([, re]) => re.test(folded))?.[0];
+
+// ISBN-13 lisible sur la capture, clé de contrôle vérifiée : identifie une édition sans ambiguïté.
+export function findIsbn(text = '') {
+  for (const [m] of String(text).matchAll(/97[89](?:[ -]?\d){10}/g)) {
+    const d = m.replace(/\D/g, '');
+    if ([...d].reduce((sum, c, i) => sum + c * (i % 2 ? 3 : 1), 0) % 10 === 0) return d;
+  }
+  return '';
+}
+
 // Lignes typiques d'interface ou de barre d'état à ne jamais proposer comme titre.
 const UI_NOISE = /^(ajouter au panier|ajouter|acheter( maintenant)?|livraison.*|partager|rechercher.*|accueil|menu|connexion|se connecter|voir (plus|tout|les).*|en stock|avis.*|\d+ avis|evaluations?.*|retour|suivant|precedent|regarder|lecture|play|telecharger|ma liste|favoris|commentaires?|accepter.*|cookies.*|sponsorise|publicite|annuler|ok|fermer|plus d'infos|infos|details|description|resume|synopsis|bande-annonce|similaires|episodes|saison \d+|reprendre|acheter.*|louer.*|abonnement.*|essai gratuit.*|tout afficher|filtrer|trier.*|panier|compte|wishlist|liste d'envies|image \d+ sur \d+|\d+ ?\/ ?\d+)$/;
 
@@ -207,7 +233,7 @@ export function analyze(ocr, { space = 'watchlist' } = {}) {
       if (s > bestBook) { bestBook = s; best = cat; }
     }
     category = best;
-  }
+  } else category = firstMatch(bestType === 'wishlist' ? PRODUCT_RULES : SCREEN_RULES, folded) || bestType;
   const confidence = evidence >= 6 ? 'forte' : evidence >= 3 ? 'moyenne' : 'faible';
 
   // --- Prix, lien visible, créateur -------------------------------------
@@ -306,14 +332,14 @@ export function analyze(ocr, { space = 'watchlist' } = {}) {
   candidates.sort((x, y) => y.score - x.score);
   const seen = new Set();
   const titleCandidates = [];
-  let title = '';
+  let title = '', titleConfidence = 0;
   for (const c of candidates) {
     const t = isProduct ? cleanLine(c.text) : tidyTitle(c.text);
     const key = fold(t);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     titleCandidates.push(t.slice(0, 140));
-    if (!title && !c.meta) title = t.slice(0, 140);
+    if (!title && !c.meta) { title = t.slice(0, 140); titleConfidence = Math.min(...c.lines.map(i => rawLines.find(l => l.index === i).confidence)); }
     if (titleCandidates.length >= 8) break;
   }
 
@@ -332,7 +358,9 @@ export function analyze(ocr, { space = 'watchlist' } = {}) {
 
   return {
     title,
+    titleConfidence, // fiabilité de lecture du titre, 0 à 100
     titleCandidates,
+    isbn: findIsbn(fullText),
     type: bestType,
     category,
     categoryReasons,

@@ -107,12 +107,40 @@ async function readPasses(img) {
     if (!width) { width = canvas.width; height = canvas.height; }
     const scale = width / canvas.width;
     if (passes.length && scale < 1.4) { canvas.width = canvas.height = 0; break; } // image déjà petite
-    const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
-    canvas.width = canvas.height = 0;
-    passes.push(flattenTesseract(data).map(l => ({ ...l, bbox: scaleBox(l.bbox, scale), pass: passes.length })));
+    passes.push(await readCanvas(worker, canvas, scale, passes.length));
+  }
+  // Aucun grand texte lu avec certitude : titre sans doute peu contrasté (rouge sur rouge sombre…).
+  // Une dernière lecture, contraste renforcé.
+  const sure = passes.flat().filter(l => l.confidence >= 70 && l.text.trim().length > 2).map(l => l.bbox.y1 - l.bbox.y0);
+  if (Math.max(0, ...sure) < height * .025) {
+    const canvas = drawToCanvas(img, null, OCR_SMALL);
+    boostContrast(canvas);
+    passes.push(await readCanvas(worker, canvas, width / canvas.width, passes.length));
   }
   const lines = mergePasses(passes);
   return { lines, width, height, text: lines.map(l => l.text).join('\n') };
+}
+
+async function readCanvas(worker, canvas, scale, pass) {
+  const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
+  canvas.width = canvas.height = 0;
+  return flattenTesseract(data).map(l => ({ ...l, bbox: scaleBox(l.bbox, scale), pass }));
+}
+
+// Gris = composante la plus claire du pixel, étirée bande par bande : fait ressortir un titre de la couleur du fond.
+function boostContrast(canvas) {
+  const ctx = canvas.getContext('2d'), { width, height } = canvas, BAND = 80;
+  for (let top = 0; top < height; top += BAND) {
+    const image = ctx.getImageData(0, top, width, Math.min(BAND, height - top)), d = image.data, counts = new Uint32Array(256);
+    for (let i = 0; i < d.length; i += 4) counts[d[i] = Math.max(d[i], d[i + 1], d[i + 2])] += 1;
+    const cut = d.length / 4 * .02;
+    let low = 0, high = 255;
+    for (let n = 0; low < 255 && (n += counts[low]) < cut; low++);
+    for (let n = 0; high > 0 && (n += counts[high]) < cut; high--);
+    const range = Math.max(24, high - low);
+    for (let i = 0; i < d.length; i += 4) d[i] = d[i + 1] = d[i + 2] = 255 - Math.min(255, Math.max(0, (d[i] - low) * 255 / range));
+    ctx.putImageData(image, 0, top);
+  }
 }
 
 const OCR_SMALL = 800;

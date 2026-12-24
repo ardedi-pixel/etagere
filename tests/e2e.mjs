@@ -22,6 +22,10 @@ async function test(name, fn) {
   catch (e) { results.push([false, name]); console.log(`✘ ${name}\n   ${String(e.message).split('\n').slice(0, 12).join('\n   ')}\n   ${(e.stack || '').split('\n').find(l => l.includes('e2e.mjs')) || ''}`); }
 }
 
+// Tests indépendants (leur propre navigation privée) : menés en parallèle du parcours principal, deux à la fois.
+const aside = [];
+const lane = async () => { for (let t; (t = aside.shift());) await test(...t); };
+
 const browser = await chromium.launch();
 const problems = [];
 async function newPage(opts = {}) {
@@ -32,355 +36,89 @@ async function newPage(opts = {}) {
   page.on('console', m => { if (m.type() === 'error') problems.push(`console: ${m.text()}`); });
   return { ctx, page };
 }
-const items = page => page.$$eval('#grid .card', cards => cards.map(c => ({
-  title: c.querySelector('.card-title')?.textContent, cat: c.querySelector('.card-cat')?.textContent,
-  sub: c.querySelector('.card-sub')?.textContent || '', img: Boolean(c.querySelector('.cover img')),
-  done: c.classList.contains('done'), link: c.querySelector('.link-badge')?.getAttribute('href') || null
-})));
-const dbCount = page => page.evaluate(() => new Promise((res, rej) => {
-  const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const q = r.result.transaction('items').objectStore('items').count(); q.onsuccess = () => { res(q.result); r.result.close(); }; q.onerror = rej; };
-}));
 
-const { ctx, page } = await newPage();
-await page.goto(BASE);
-await page.waitForSelector('#emptyState:not([hidden])');
-
-await test('ajout manuel d’un film, persistance après rechargement', async () => {
-  await page.click('#addButton');
-  await page.fill('#itemName', 'Dune : deuxième partie');
-  await page.fill('#itemCreator', 'Denis Villeneuve');
+// --- Outils --------------------------------------------------------------------
+const rows = (page, db = 'etagere-personnelle', store = 'items') => page.evaluate(([db, store]) => new Promise((res, rej) => {
+  const r = indexedDB.open(db);
+  r.onsuccess = () => { const q = r.result.transaction(store).objectStore(store).getAll(); q.onsuccess = () => { r.result.close(); res(q.result.map(i => ({ ...i, data: undefined, bytes: i.data?.byteLength, image: i.image && { bytes: i.image.data?.byteLength } }))); }; q.onerror = () => rej(q.error); };
+}), [db, store]);
+const live = async page => (await rows(page)).filter(i => !i.deletedAt);
+const titles = page => page.$$eval('#grid .card-title', els => els.map(e => e.textContent));
+const go = (page, tab) => page.click(`.tab[data-value="${tab}"]`);
+const closed = (page, id) => page.waitForSelector(id, { state: 'hidden' });
+const card = (page, text) => page.locator('#grid [data-id]', { hasText: text });
+const closeTop = async page => { const id = await page.evaluate(() => document.elementFromPoint(innerWidth / 2, innerHeight - 30).closest('dialog').id); await page.click(`#${id} [data-act="closeSheet"]`); await closed(page, `#${id}`); };
+const open = async (page, text) => { await card(page, text).locator('.card-main').click(); await page.waitForSelector('#detailSheet[open]'); };
+const version_ = async page => { if (await page.locator('.tab[aria-current]').getAttribute('data-value') !== 'home') await go(page, 'home'); await page.click('[data-act="openSettings"]'); const v = (await page.textContent('.version')).replace('Étagère ', ''); await closeTop(page); return v; };
+async function add(page, { type, name, ...fields }) {
+  await page.click('.tab-add');
+  if (type) await page.click(`#typeSwitch [data-type="${type}"]`);
+  await page.fill('#itemName', name);
+  for (const [k, v] of Object.entries(fields)) await page.fill(`#item${k}`, v);
   await page.click('#saveButton');
-  await page.waitForSelector('#itemSheet', { state: 'hidden' });
-  let list = await items(page);
-  assert.equal(list.length, 1); assert.equal(list[0].title, 'Dune : deuxième partie'); assert.equal(list[0].sub, 'Denis Villeneuve');
-  await page.reload(); await page.waitForSelector('#grid .card');
-  list = await items(page);
-  assert.equal(list.length, 1);
-});
-
-await test('titre obligatoire et lien invalide refusés', async () => {
-  await page.click('#addButton');
-  await page.click('#saveButton');
-  assert.match(await page.textContent('#formError'), /titre/);
-  await page.fill('#itemName', 'Test lien');
-  await page.fill('#itemUrl', 'pas un lien');
-  await page.click('#saveButton');
-  assert.match(await page.textContent('#formError'), /lien/i);
-  await page.fill('#itemUrl', 'www.allocine.fr/film/123');
-  await page.click('#saveButton');
-  await page.waitForSelector('#itemSheet', { state: 'hidden' });
-  const stored = await page.evaluate(() => new Promise(res => { const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const q = r.result.transaction('items').objectStore('items').getAll(); q.onsuccess = () => res(q.result.find(i => i.name === 'Test lien')); }; }));
-  assert.equal(stored.url, 'https://www.allocine.fr/film/123');
-});
-
-await test('doublon signalé avant enregistrement', async () => {
-  await page.click('#addButton');
-  await page.fill('#itemName', 'dune : DEUXIEME partie');
-  await page.click('#saveButton');
-  assert.match(await page.textContent('#formError'), /déjà dans ta watchlist/);
-  await page.click('#cancelForm');
-  assert.equal(await dbCount(page), 2);
-});
-
-await test('cocher « terminé » : annulable d’un second toucher, puis change de liste', async () => {
-  const check = page.locator('.card', { hasText: 'Dune' }).locator('.check-btn');
-  const gone = () => page.waitForFunction(() => ![...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('Dune')), null, { timeout: 4000 });
-  await check.click();
-  await page.waitForSelector('.card.done');
-  assert.match(await page.textContent('[data-status="done"]'), /1/, 'compteur mis à jour tout de suite');
-  await check.click(); // annule
-  await page.waitForFunction(() => !document.querySelector('.card.done'));
-  await page.waitForTimeout(1800);
-  assert.ok((await items(page)).some(i => i.title.includes('Dune')), 'toujours dans la liste');
-  await check.click();
-  await gone();
-  await page.click('#statusToggle [data-status="done"]');
-  const list = await items(page);
-  assert.equal(list.length, 1); assert.ok(list[0].done);
-  assert.equal(await page.isVisible('#toast'), false, 'aucun message affiché');
-  await check.click();
-  await gone();
-  await page.click('#statusToggle [data-status="todo"]');
-});
-
-await test('modifier : film → livre de philosophie, filtre par sous-catégorie', async () => {
-  await page.locator('.card', { hasText: 'Test lien' }).locator('.card-main').first().click();
-  await page.waitForSelector('#itemSheet[open]');
-  assert.equal(await page.inputValue('#itemName'), 'Test lien');
-  await page.click('#typeSwitch [data-type="book"]');
-  await page.click('#bookCatChips [data-cat="philosophie"]');
-  await page.fill('#itemName', 'L’Éthique');
-  await page.fill('#itemCreator', 'Spinoza');
-  await page.click('#saveButton');
-  await page.waitForSelector('#itemSheet', { state: 'hidden' });
-  await page.click('#typeSegments [data-type="book"]');
-  await page.click('#bookChips [data-cat="philosophie"]');
-  let list = await items(page);
-  assert.equal(list.length, 1); assert.equal(list[0].cat, 'Livre · Philosophie');
-  assert.equal(await page.isVisible('#bookChips [data-cat="roman"]'), false, 'catégories inutilisées masquées');
-  await page.click('#typeSegments [data-type="all"]');
-});
-
-await test('import de 4 captures : lecture locale, propositions, recadrage, enregistrement', async () => {
-  await page.click('#addButton');
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#chooseCaptures')]);
-  await chooser.setFiles([fx('film.png'), fx('book.png'), fx('manga.png'), fx('blank.jpg')]);
-  await page.waitForSelector('#itemSheet[open]');
-  assert.equal(await page.textContent('#queueInfo'), '1 sur 4');
-
-  // 1. Film
-  await page.waitForSelector('#analysis.done', { timeout: 60000 });
-  assert.equal(await page.inputValue('#itemName'), 'Interstellar');
-  assert.equal(await page.inputValue('#itemCreator'), 'Christopher Nolan');
-  assert.equal(await page.getAttribute('#typeSwitch [data-type="film"]', 'aria-checked'), 'true');
-  assert.match(await page.textContent('#categoryHint'), /Proposé d’après/);
-  // Cadrage proposé : l'affiche seule (lignes 160 à 1600 sur 2556)
-  const auto = await page.$eval('#cropBox', b => [b.style.left, b.style.top, b.style.width, b.style.height].map(parseFloat));
-  [0, 6.3, 100, 56.3].forEach((v, i) => assert.ok(Math.abs(auto[i] - v) < 2, 'cadrage proposé ' + auto));
-  // Recadrage : tracer une zone sur la partie affiche
-  await page.click('#cropButton');
-  const drag = async (sel, fx, fy) => {
-    const stageBox = await page.locator('#mediaStage').boundingBox();
-    const h = await page.locator(sel).boundingBox();
-    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(stageBox.x + stageBox.width * fx, stageBox.y + stageBox.height * fy, { steps: 8 });
-    await page.mouse.up();
-  };
-  await drag('#cropBox .handle.se', 0.95, 0.62);
-  await drag('#cropBox .handle.nw', 0.05, 0.07);
-  await page.click('#cropButton'); // Terminer
-  assert.equal(await page.isVisible('#cropBox'), true);
-  await page.screenshot({ path: path.join(OUT, 'import-film.png') });
-  await page.click('#saveButton');
-
-  // 2. Livre
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '2 sur 4');
-  await page.waitForSelector('#analysis.done', { timeout: 60000 });
-  assert.equal(await page.inputValue('#itemName'), 'Ainsi Parlait Zarathoustra');
-  assert.equal(await page.inputValue('#itemCreator'), 'Friedrich Nietzsche');
-  assert.equal(await page.getAttribute('#typeSwitch [data-type="book"]', 'aria-checked'), 'true');
-  assert.equal(await page.getAttribute('#bookCatChips [data-cat="philosophie"]', 'aria-checked'), 'true');
-  await page.screenshot({ path: path.join(OUT, 'import-book.png') });
-  await page.click('#saveButton');
-
-  // 3. Manga : on choisit un autre texte repéré, puis on corrige
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '3 sur 4');
-  await page.waitForSelector('#analysis.done', { timeout: 60000 });
-  assert.equal(await page.inputValue('#itemName'), 'One Piece');
-  assert.equal(await page.getAttribute('#bookCatChips [data-cat="manga"]', 'aria-checked'), 'true');
-  await page.fill('#itemName', 'One Piece — tome 105');
-  await page.click('#saveButton');
-
-  // 4. Photo sans texte : aucun titre inventé, on ignore
-  await page.waitForFunction(() => document.getElementById('queueInfo').textContent === '4 sur 4');
-  await page.waitForFunction(() => document.getElementById('analysis').classList.contains('done'), null, { timeout: 60000 });
-  assert.equal(await page.inputValue('#itemName'), '');
-  assert.match(await page.textContent('#analysisStatusText'), /Aucun texte lisible/);
-  await page.click('#skipButton');
-  await page.waitForSelector('#itemSheet', { state: 'hidden' });
-
-  const list = await items(page);
-  const titles = list.map(i => i.title);
-  for (const t of ['Interstellar', 'Ainsi Parlait Zarathoustra', 'One Piece — tome 105']) assert.ok(titles.includes(t), t);
-  assert.ok(list.filter(i => i.img).length >= 3);
-  assert.equal(await dbCount(page), 5);
-  // Image recadrée : plus large que haute ? (zone tracée ≈ 0.9 × 0.55 d'une capture 1179×2556)
-  const dims = await page.evaluate(() => new Promise(res => { const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const q = r.result.transaction('items').objectStore('items').getAll(); q.onsuccess = () => { const it = q.result.find(i => i.name === 'Interstellar'); res({ w: it.image.w, h: it.image.h, bytes: it.image.data.byteLength, isAB: it.image.data instanceof ArrayBuffer }); }; }; }));
-  assert.ok(dims.isAB, 'image stockée en ArrayBuffer');
-  assert.ok(dims.h === 1000 && dims.w / dims.h > 0.65 && dims.w / dims.h < 0.85, 'proportions du recadrage ' + JSON.stringify(dims));
-  assert.ok(dims.bytes < 400_000, `image compressée (${dims.bytes} o)`);
-  await page.screenshot({ path: path.join(OUT, 'watchlist.png') });
-});
-
-await test('wishlist : capture produit, prix détecté, lien jamais inventé, lien collé', async () => {
-  await page.click('.tab[data-space="wishlist"]');
-  await page.click('#addButton');
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#chooseCaptures')]);
-  await chooser.setFiles([fx('product.png')]);
-  await page.waitForSelector('#analysis.done', { timeout: 60000 });
-  assert.equal(await page.getAttribute('#typeSwitch [data-type="wishlist"]', 'aria-checked'), 'true');
-  assert.match(await page.inputValue('#itemName'), /^Sony WH-1000XM5/);
-  assert.equal(await page.inputValue('#itemPrice'), '349,99 €');
-  assert.equal(await page.inputValue('#itemUrl'), '', 'aucun lien ne doit être inventé');
-  assert.match(await page.textContent('#urlHint'), /amazon\.fr/);
-  await page.screenshot({ path: path.join(OUT, 'import-product.png') });
-  // Coller depuis le presse-papiers (texte partagé contenant un lien)
-  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
-  await page.evaluate(() => navigator.clipboard.writeText('Regarde : https://www.amazon.fr/dp/B09XS7JWHH?ref=abc'));
-  await page.click('[data-paste="itemUrl"]');
-  await page.waitForFunction(() => document.getElementById('itemUrl').value !== '');
-  assert.equal(await page.inputValue('#itemUrl'), 'https://www.amazon.fr/dp/B09XS7JWHH?ref=abc');
-  await page.click('#saveButton');
-  await page.waitForSelector('#itemSheet', { state: 'hidden' });
-  const list = await items(page);
-  assert.equal(list.length, 1);
-  assert.equal(list[0].link, 'https://www.amazon.fr/dp/B09XS7JWHH?ref=abc');
-  assert.match(list[0].sub, /349,99 €/); assert.match(await page.textContent('.link-badge'), /amazon\.fr/);
-  assert.match(await page.textContent('#summary'), /349,99/);
-  await page.screenshot({ path: path.join(OUT, 'wishlist.png') });
-  await page.click('.tab[data-space="watchlist"]');
-});
-
-await test('recherche insensible aux accents et à la casse', async () => {
-  await page.fill('#searchInput', 'zarathoustra nietzsche');
-  assert.deepEqual((await items(page)).map(i => i.title), ['Ainsi Parlait Zarathoustra']);
-  await page.fill('#searchInput', 'ETHIQUE');
-  assert.deepEqual((await items(page)).map(i => i.title), ['L’Éthique']);
-  await page.fill('#searchInput', 'xyzxyz');
-  assert.equal(await page.isVisible('#emptyState'), true);
-  await page.click('#clearSearch');
-  assert.ok((await items(page)).length >= 4);
-});
-
-await test('tri A → Z', async () => {
-  await page.selectOption('#sortSelect', 'az');
-  const titles = (await items(page)).map(i => i.title);
-  assert.deepEqual(titles, [...titles].sort((a, b) => a.localeCompare(b, 'fr', { sensitivity: 'base' })));
-});
-
-await test('suppression avec annulation', async () => {
-  await page.locator('.card', { hasText: 'One Piece' }).locator('.card-main').first().click();
-  await page.click('#deleteButton');
-  await page.waitForFunction(() => ![...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('One Piece')));
-  assert.equal(await dbCount(page), 5);
-  await page.click('#toastAction');
-  await page.waitForFunction(() => [...document.querySelectorAll('.card-title')].some(t => t.textContent.includes('One Piece')));
-  assert.equal(await dbCount(page), 6);
-});
-
-let backupPath;
-await test('export de la sauvegarde complète (images incluses)', async () => {
-  await page.click('#dataButton');
-  await page.waitForSelector('#dataSheet[open]');
-  assert.match(await page.textContent('#statsList'), /Livres/);
-  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#exportButton')]);
-  backupPath = path.join(OUT, dl.suggestedFilename());
-  await dl.saveAs(backupPath);
-  const data = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
-  assert.equal(data.app, 'etagere-personnelle'); assert.equal(data.version, 2);
-  assert.equal(data.items.length, 6);
-  assert.ok(data.items.filter(i => i.image?.data?.startsWith('data:image/jpeg;base64,')).length >= 4);
-  assert.match(await page.textContent('#backupStatus'), /Dernière sauvegarde/);
-  await page.screenshot({ path: path.join(OUT, 'data-sheet.png') });
-  await page.click('#dataSheet [data-close]');
-});
-
-await test('restauration sur un appareil vierge, puis restauration idempotente', async () => {
-  const fresh = await newPage();
-  await fresh.page.goto(BASE);
-  await fresh.page.waitForSelector('#emptyState:not([hidden])');
-  await fresh.page.click('#dataButton');
-  await fresh.page.setInputFiles('#restoreInput', backupPath);
-  await fresh.page.waitForFunction(() => /ajoutée/.test(document.getElementById('dataMessage').textContent));
-  assert.match(await fresh.page.textContent('#dataMessage'), /6 fiches ajoutées/);
-  assert.equal(await dbCount(fresh.page), 6);
-  await fresh.page.setInputFiles('#restoreInput', backupPath);
-  await fresh.page.waitForFunction(() => /Tout était déjà là/.test(document.getElementById('dataMessage').textContent));
-  await fresh.page.click('#dataSheet [data-close]');
-  const list = await items(fresh.page);
-  assert.ok(list.filter(i => i.img).length >= 3);
-  await fresh.ctx.close();
-});
-
-await test('restauration d’une sauvegarde du prototype (format v1)', async () => {
-  const fresh = await newPage();
-  await fresh.page.goto(BASE);
-  const png = 'data:image/png;base64,' + fs.readFileSync(fx('book.png')).toString('base64');
-  const v1 = { app: 'etagere-personnelle', version: 1, exportedAt: '2026-01-01T00:00:00Z', items: [
-    { id: 'old-1', type: 'book', category: 'science-fiction', name: 'Fondation', creator: 'Asimov', url: '', notes: '', done: false, imageBlob: png, createdAt: 1700000000000, updatedAt: 1700000000000 },
-    { id: 'old-2', type: 'wishlist', category: 'wishlist', name: 'Lampe', creator: '', url: 'https://exemple.com/lampe', notes: '', done: false, imageBlob: null, createdAt: 1700000000001, updatedAt: 1700000000001 },
-    { id: 'bad', type: 'inconnu', name: 'x' }
-  ] };
-  const file = path.join(OUT, 'v1.json'); fs.writeFileSync(file, JSON.stringify(v1));
-  await fresh.page.click('#dataButton');
-  await fresh.page.setInputFiles('#restoreInput', file);
-  await fresh.page.waitForFunction(() => /ajoutée/.test(document.getElementById('dataMessage').textContent));
-  assert.match(await fresh.page.textContent('#dataMessage'), /2 fiches ajoutées, 1 entrée illisible/);
-  await fresh.page.click('#dataSheet [data-close]');
-  const list = await items(fresh.page);
-  assert.equal(list.length, 1); assert.equal(list[0].cat, 'Livre · Science-fiction'); assert.ok(list[0].img);
-  await fresh.ctx.close();
-});
-
-await test('migration automatique des données du prototype (images Blob)', async () => {
-  const fresh = await newPage();
-  await fresh.page.goto(BASE + 'manifest.webmanifest');
-  const pngB64 = fs.readFileSync(fx('film.png')).toString('base64');
-  await fresh.page.evaluate(b64 => new Promise((res, rej) => {
-    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-    const r = indexedDB.open('etagere-personnelle', 1);
+  await closed(page, '#formSheet');
+}
+const start = async (opts, url = BASE) => { const f = await newPage(opts); await f.page.goto(url); await f.page.waitForSelector('.tab'); return f; };
+const importFiles = async (page, files) => { await page.click('.tab-add'); await page.setInputFiles('#captureInput', files.map(fx)); };
+// Remplit la base avant l'ouverture de l'app, dans la structure voulue.
+const plant = (page, version, records) => page.evaluate(async ([version, records]) => {
+  const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  for (const r of records) { if (r.image) r.image = { ...r.image, data: bytes(r.image.data).buffer }; if (r.imageBlob) r.imageBlob = new Blob([bytes(r.imageBlob)], { type: 'image/png' }); }
+  await new Promise((res, rej) => {
+    const r = indexedDB.open('etagere-personnelle', version);
     r.onupgradeneeded = () => r.result.createObjectStore('items', { keyPath: 'id' });
-    r.onsuccess = () => {
-      const tx = r.result.transaction('items', 'readwrite');
-      tx.objectStore('items').put({ id: 'proto', type: 'film', category: 'film', name: 'Ancien film', creator: '', url: '', notes: 'du prototype', done: true, imageBlob: new Blob([bytes], { type: 'image/png' }), createdAt: 1, updatedAt: 1 });
-      tx.oncomplete = () => { r.result.close(); res(); }; tx.onerror = rej;
-    };
-  }), pngB64);
-  await fresh.page.goto(BASE);
-  await fresh.page.click('#statusToggle [data-status="all"]');
-  await fresh.page.waitForFunction(() => document.querySelector('.card .cover img'));
-  const migrated = await fresh.page.evaluate(() => new Promise(res => { const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const q = r.result.transaction('items').objectStore('items').get('proto'); q.onsuccess = () => res({ hasBlob: 'imageBlob' in q.result, ab: q.result.image?.data instanceof ArrayBuffer, w: q.result.image?.w, notes: q.result.notes, done: q.result.done }); }; }));
-  assert.deepEqual(migrated, { hasBlob: false, ab: true, w: 461, notes: 'du prototype', done: true });
-  await fresh.ctx.close();
-});
-
-await test('hors ligne : l’app et la lecture des captures fonctionnent sans réseau', async () => {
-  const fresh = await newPage();
-  await fresh.page.goto(BASE);
-  await fresh.page.evaluate(() => navigator.serviceWorker.ready);
-  await fresh.page.reload();
-  // Laisser le service worker mettre en cache le moteur OCR.
-  const cached = () => fresh.page.evaluate(async () => (await (await caches.open('etagere-vendor-tesseract-7.0.0')).keys()).length);
-  for (let i = 0; i < 60 && await cached() < 5; i++) await fresh.page.waitForTimeout(500);
-  assert.equal(await cached(), 5);
-  await fresh.ctx.setOffline(true);
-  await fresh.page.reload();
-  await fresh.page.waitForSelector('#emptyState:not([hidden])');
-  await fresh.page.click('#addButton');
-  const [chooser] = await Promise.all([fresh.page.waitForEvent('filechooser'), fresh.page.click('#chooseCaptures')]);
-  await chooser.setFiles([fx('manga.png')]);
-  await fresh.page.waitForSelector('#analysis.done', { timeout: 60000 });
-  assert.equal(await fresh.page.inputValue('#itemName'), 'One Piece');
-  await fresh.ctx.close();
-});
-
-await test('erreur visible dans la fiche ouverte, saisie conservée à l’import, lien ouvrable', async () => {
-  await page.click('#addButton');
-  await page.fill('#itemNotes', 'conseillé par Léa');
-  await page.setInputFiles('#captureInput', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
-  assert.match(await page.textContent('#formError'), /fichiers image/);
-  await page.setInputFiles('#captureInput', [fx('blank.jpg')]);
-  await page.waitForSelector('#skipButton:not([hidden])');
-  assert.equal(await page.inputValue('#itemNotes'), 'conseillé par Léa');
-  assert.equal(await page.isVisible('#openUrl'), false);
-  await page.fill('#itemUrl', 'exemple.com/x');
-  assert.equal(await page.getAttribute('#openUrl', 'href'), 'https://exemple.com/x');
-  await page.click('#cancelForm');
-});
-
-await test('connexion à la base coupée (iOS, retour d’arrière-plan) : l’enregistrement aboutit', async () => {
-  const fresh = await newPage();
-  await fresh.page.addInitScript(() => {
-    const open = IDBFactory.prototype.open;
-    IDBFactory.prototype.open = function (...a) { const r = open.apply(this, a); r.addEventListener('success', () => { window.__db = r.result; }); return r; };
+    r.onsuccess = () => { const tx = r.result.transaction('items', 'readwrite'); records.forEach(i => tx.objectStore('items').put(i)); tx.oncomplete = () => { r.result.close(); res(); }; tx.onerror = rej; };
   });
-  await fresh.page.goto(BASE);
-  await fresh.page.waitForSelector('#emptyState:not([hidden])');
-  await fresh.page.evaluate(() => window.__db.close());
-  await fresh.page.click('#addButton');
-  await fresh.page.fill('#itemName', 'Survit');
-  await fresh.page.click('#saveButton');
-  await fresh.page.waitForSelector('#itemSheet', { state: 'hidden' });
-  assert.equal(await dbCount(fresh.page), 1);
-  await fresh.ctx.close();
-});
+}, [version, records]);
+const b64 = f => fs.readFileSync(fx(f)).toString('base64');
 
-await test('mise à jour : proposée quand elle est prête, appliquée en un toucher, fiches intactes', async () => {
+aside.push(['mise à jour depuis la version 2.3 : fiches et images intactes, copie de sécurité faite avant', async () => {
+  const { ctx, page: p } = await newPage(); await p.goto(BASE + 'manifest.webmanifest');
+  const img = b64('film.png'), size = Buffer.from(img, 'base64').length;
+  await plant(p, 1, [
+    { id: 'a', type: 'film', category: 'film', name: 'Ancien film', creator: 'X', url: 'https://a.fr/', notes: 'à garder', done: true, image: { data: img, type: 'image/png', w: 10, h: 10 }, createdAt: 1000, updatedAt: 2000 },
+    { id: 'b', type: 'book', category: 'philosophie', name: 'Ancien livre', creator: '', url: '', notes: '', done: false, image: null, createdAt: 1100, updatedAt: 1100 },
+    { id: 'c', type: 'wishlist', category: 'wishlist', name: 'Ancien article', price: '10,00 €', url: 'https://b.fr/x', notes: '', done: false, image: { data: img, type: 'image/png' }, createdAt: 1200, updatedAt: 1200 },
+    { id: 'p', type: 'film', category: 'film', name: 'Du prototype', done: false, imageBlob: b64('book.png'), createdAt: 1, updatedAt: 1 }]);
+  await p.goto(BASE); await p.waitForSelector('.home-section');
+  const all = await live(p), images = await rows(p, undefined, 'images'); assert.equal(all.length, 4);
+  const a = all.find(i => i.id === 'a'); assert.deepEqual([a.name, a.notes, a.url, a.done, a.createdAt, a.updatedAt], ['Ancien film', 'à garder', 'https://a.fr/', true, 1000, 2000]);
+  assert.equal(images.find(i => i.id === 'a').bytes, size, 'image à l’octet près'); assert.equal(images.length, 3, 'image du prototype convertie');
+  const copy = await rows(p, 'etagere-securite'); assert.equal(copy.length, 4); assert.equal(copy.find(i => i.id === 'a').image.bytes, size);
+  await p.click('[data-act="openSettings"]'); const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-act="exportCopy"]')]);
+  assert.equal(JSON.parse(fs.readFileSync(await dl.path(), 'utf8')).items.filter(i => i.item.image).length, 3); await ctx.close();
+}]);
+
+aside.push(['copie de sécurité impossible : rien n’est modifié, export proposé, reprise ensuite', async () => {
+  const { ctx, page: p } = await newPage(); await p.goto(BASE + 'manifest.webmanifest');
+  await plant(p, 1, [{ id: 'a', type: 'film', category: 'film', name: 'Précieux', done: false, image: { data: b64('blank.jpg'), type: 'image/jpeg' }, createdAt: 1, updatedAt: 1 }]);
+  await p.addInitScript(() => { if (sessionStorage.ok) return; const o = IDBFactory.prototype.open; IDBFactory.prototype.open = function (n, v) { if (n === 'etagere-securite') throw new DOMException('plein', 'QuotaExceededError'); return o.apply(this, v ? [n, v] : [n]); }; });
+  await p.goto(BASE); await p.waitForSelector('[data-act="exportRaw"]');
+  assert.match(await p.textContent('#screen'), /Tes fiches sont intactes/); const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-act="exportRaw"]')]);
+  assert.ok(JSON.parse(fs.readFileSync(await dl.path(), 'utf8')).items[0].item.image); assert.ok((await rows(p))[0].image.bytes, 'base inchangée');
+  await p.evaluate(() => { sessionStorage.ok = 1; }); await p.click('[data-act="reload"]'); await p.waitForSelector('.home-section, .shelf, .quiet-btn[data-act="customizeHome"]');
+  assert.ok((await live(p))[0].img); await ctx.close();
+}]);
+
+aside.push(['hors ligne : l’app et la lecture des captures fonctionnent sans réseau', async () => {
+  const { ctx, page: p } = await start(); await p.evaluate(() => navigator.serviceWorker.ready); await p.reload();
+  const cached = () => p.evaluate(async () => (await (await caches.open('etagere-vendor-tesseract-7.0.0')).keys()).length);
+  for (let i = 0; i < 60 && await cached() < 5; i++) await p.waitForTimeout(500);
+  assert.equal(await cached(), 5); await ctx.setOffline(true); await p.reload(); await p.waitForSelector('.tab');
+  await importFiles(p, ['manga.png']); await p.waitForSelector('#analysis.done', { timeout: 60000 }); assert.equal(await p.inputValue('#itemName'), 'One Piece'); await ctx.close();
+}]);
+
+aside.push(['connexion à la base coupée (iOS, retour d’arrière-plan) : l’enregistrement aboutit', async () => {
+  const { ctx, page: p } = await newPage();
+  await p.addInitScript(() => { const open = IDBFactory.prototype.open; IDBFactory.prototype.open = function (...a) { const r = open.apply(this, a); r.addEventListener('success', () => { if (a[0] === 'etagere-personnelle') window.__db = r.result; }); return r; }; });
+  await p.goto(BASE); await p.waitForSelector('.tab'); await p.evaluate(() => window.__db.close()); await add(p, { name: 'Survit' }); assert.equal((await live(p)).length, 1); await ctx.close();
+}]);
+
+aside.push(['mise à jour : proposée quand elle est prête, appliquée en un toucher, fiches intactes', async () => {
   // Serveur à part, dont on change la version publiée pendant le test.
   const root = path.join(here, '..');
   let version = null;
-  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
   const server = http.createServer((req, res) => {
     const name = decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/\/$/, '/index.html');
     try {
@@ -395,107 +133,348 @@ await test('mise à jour : proposée quand elle est prête, appliquée en un tou
     const p = fresh.page;
     await p.goto(`http://localhost:${server.address().port}/`);
     await p.waitForFunction(() => navigator.serviceWorker.controller);
-    await p.click('#addButton'); await p.fill('#itemName', 'Avant mise à jour'); await p.click('#saveButton');
-    await p.waitForSelector('#grid .card');
+    await add(p, { name: 'Avant mise à jour' });
     assert.equal(await p.isVisible('#updateRow'), false);
-    const before = await p.textContent('#appVersion');
+    const before = await version_(p);
     assert.equal(before, /VERSION = '([^']+)/.exec(fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8'))[1], 'app.js et service-worker.js : même version');
     version = '99.0.0';
     await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // retour dans l'app
     await p.waitForSelector('#updateRow:not([hidden])', { timeout: 10000 });
     await p.screenshot({ path: path.join(OUT, 'update.png') });
     await Promise.all([p.waitForEvent('load'), p.click('#updateButton')]);
-    await p.waitForFunction(() => document.getElementById('appVersion').textContent === '99.0.0');
-    assert.equal((await items(p))[0].title, 'Avant mise à jour');
+    await p.waitForSelector('.tab');
+    assert.equal(await version_(p), '99.0.0');
+    assert.equal((await rows(p))[0].name, 'Avant mise à jour');
     assert.equal(await p.isVisible('#updateRow'), false);
   } finally { await fresh.ctx.close(); server.close(); }
-});
+}]);
 
-await test('app fermée par iOS pendant une saisie : fiche, captures et saisies retrouvées', async () => {
-  const { ctx, page: p } = await newPage();
-  await p.goto(BASE);
-  await p.click('#addButton');
-  await p.setInputFiles('#captureInput', [fx('film.png'), fx('book.png')]);
-  await p.waitForSelector('#analysis.done');
-  await p.click('#skipButton');
-  await p.waitForFunction(() => document.querySelector('#analysis.done') && document.getElementById('itemName').value);
-  await p.fill('#itemName', 'Mon titre'); await p.fill('#itemNotes', 'à offrir');
-  await p.reload(); // même effet qu'une fermeture : la mémoire est perdue
-  await p.waitForSelector('#itemSheet[open]');
-  assert.equal(await p.textContent('#queueInfo'), '2 sur 2');
-  await p.waitForSelector('#analysis.done', { timeout: 30000 });
+
+aside.push(['app fermée par iOS pendant une saisie : captures et saisies retrouvées', async () => {
+  const { ctx, page: p } = await start(); await importFiles(p, ['film.png', 'book.png']);
+  await p.waitForFunction(() => document.querySelectorAll('.queue-row').length === 2 && !document.querySelector('.queue-row .spinner'), null, { timeout: 60000 });
+  await p.click('.queue-row >> nth=0'); await p.click('#skipButton'); await p.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
+  await p.click('.queue-row'); await p.fill('#itemName', 'Mon titre'); await p.fill('#itemNotes', 'à offrir');
+  await p.reload(); await p.waitForSelector('#formSheet[open]'); await p.waitForSelector('#analysis.done', { timeout: 30000 });
   assert.equal(await p.inputValue('#itemName'), 'Mon titre'); assert.equal(await p.inputValue('#itemNotes'), 'à offrir');
-  await p.click('#saveButton');
-  await p.waitForSelector('#itemSheet', { state: 'hidden' });
-  assert.ok((await items(p))[0].img, 'capture conservée');
-  // Modification en cours, puis fiche fermée : rien ne revient ensuite.
-  await p.click('.card-main'); await p.fill('#itemCreator', 'Quelqu’un');
-  await p.reload(); await p.waitForSelector('#itemSheet[open]');
-  assert.equal(await p.textContent('#formTitle'), 'Modifier'); assert.equal(await p.inputValue('#itemCreator'), 'Quelqu’un');
-  await p.click('#cancelForm');
-  await p.reload(); await p.waitForSelector('#grid .card'); await p.waitForTimeout(300);
-  assert.equal(await p.isVisible('#itemSheet'), false);
-  await ctx.close();
-});
+  await p.click('#saveButton'); await closed(p, '#formSheet'); await closed(p, '#queueSheet'); assert.ok((await live(p))[0].img, 'capture conservée');
+  await go(p, 'watchlist'); await open(p, 'Mon titre'); await p.click('[data-act="editItem"]'); await p.fill('#itemCreator', 'Quelqu’un');
+  await p.reload(); await p.waitForSelector('#formSheet[open]'); assert.equal(await p.textContent('#formTitle'), 'Modifier'); assert.equal(await p.inputValue('#itemCreator'), 'Quelqu’un');
+  await p.click('#cancelForm'); await p.reload(); await p.waitForSelector('#grid .card'); await p.waitForTimeout(300); assert.equal(await p.isVisible('#formSheet'), false); await ctx.close();
+}]);
 
-await test('moteur de lecture coupé en route : relancé tout seul', async () => {
-  const { ctx, page: p } = await newPage({ serviceWorkers: 'block' });
-  let calls = 0;
+aside.push(['moteur de lecture coupé en route : relancé tout seul', async () => {
+  const { ctx, page: p } = await newPage({ serviceWorkers: 'block' }); let calls = 0;
   await p.route('**/worker.min.js', r => ++calls === 1 ? r.fulfill({ contentType: 'text/javascript', body: '' }) : r.continue());
-  await p.clock.install();
-  await p.goto(BASE);
-  await p.click('#addButton'); await p.setInputFiles('#captureInput', fx('film.png'));
-  await p.waitForFunction(() => window.Tesseract);
-  await p.clock.runFor(50000);
-  await p.waitForSelector('#analysis.done', { timeout: 20000 });
-  assert.equal(await p.inputValue('#itemName'), 'Interstellar'); assert.equal(calls, 2);
-  await ctx.close();
-});
+  await p.clock.install(); await p.goto(BASE); await p.waitForSelector('.tab'); await importFiles(p, ['film.png']); await p.waitForFunction(() => window.Tesseract); await p.clock.runFor(50000);
+  await p.waitForSelector('#analysis.done', { timeout: 20000 }); assert.equal(await p.inputValue('#itemName'), 'Interstellar'); assert.equal(calls, 2); await ctx.close();
+}]);
 
-await test('grande collection : affichage progressif, position gardée après une modification', async () => {
-  const { ctx, page: p } = await newPage();
-  await p.goto(BASE); await p.waitForSelector('#emptyState:not([hidden])');
-  await p.evaluate(() => new Promise(res => { const r = indexedDB.open('etagere-personnelle'); r.onsuccess = () => { const t = r.result.transaction('items', 'readwrite'); for (let i = 1; i <= 500; i++) t.objectStore('items').put({ id: `i${i}`, type: 'film', name: `Film ${i}`, done: false, createdAt: i, updatedAt: i }); t.oncomplete = () => { r.result.close(); res(); }; }; }));
-  await p.reload(); await p.waitForSelector('#grid .card');
-  assert.ok(await p.locator('.card').count() < 200, 'pas tout d’un coup');
-  assert.match(await p.textContent('[data-status="todo"]'), /500/);
-  for (let i = 0; i < 40 && await p.locator('.card').count() < 500; i++) { await p.evaluate(() => scrollTo(0, document.body.scrollHeight)); await p.waitForTimeout(60); }
-  assert.equal(await p.locator('.card').count(), 500, 'toutes atteignables');
-  const card = p.locator('.card', { has: p.locator('.card-title', { hasText: /^Film 100$/ }) });
-  await card.scrollIntoViewIfNeeded(); const y = await p.evaluate(() => scrollY);
-  await card.locator('.card-main').click(); await p.fill('#itemName', 'Film 100 bis'); await p.click('#saveButton');
-  await p.waitForSelector('#itemSheet', { state: 'hidden' });
+aside.push(['5 000 fiches : ouverture, recherche et position rapides et stables', async () => {
+  const { ctx, page: p } = await start();
+  await p.evaluate(async () => { const { putAll } = await import('./js/db.js'); const l = []; for (let i = 1; i <= 5000; i++) l.push({ item: { id: `i${i}`, type: 'film', category: 'film', name: `Film ${i}`, done: false, createdAt: i, updatedAt: i }, image: null }); await putAll(l); });
+  const t0 = Date.now(); await p.reload(); await p.waitForSelector('.home-section'); const opened = Date.now() - t0;
+  await go(p, 'watchlist'); assert.ok(await p.locator('.card').count() < 200, 'pas tout d’un coup'); assert.match(await p.textContent('#statusTabs [data-value="todo"]'), /5.000/);
+  for (let i = 0; i < 12; i++) { await p.evaluate(() => scrollTo(0, document.body.scrollHeight)); await p.waitForTimeout(60); }
+  const c = p.locator('.card', { has: p.locator('.card-title', { hasText: /^Film 4800$/ }) }); await c.scrollIntoViewIfNeeded(); const y = await p.evaluate(() => scrollY); assert.ok(y > 3000);
+  await c.locator('.card-main').click(); await p.click('[data-act="editItem"]'); await p.fill('#itemName', 'Film 4800 bis'); await p.click('#saveButton'); await closed(p, '#formSheet'); await closeTop(p); await closed(p, '#detailSheet');
   assert.ok(Math.abs(await p.evaluate(() => scrollY) - y) < 60, 'position conservée');
-  await p.fill('#searchInput', 'film 7'); assert.equal(await p.locator('.card').count(), 60);
+  await go(p, 'search'); const ms = await p.evaluate(() => { const i = document.getElementById('searchInput'), t = performance.now(); i.value = 'film 77'; i.dispatchEvent(new Event('input', { bubbles: true })); return performance.now() - t; });
+  assert.ok(opened < 5000 && ms < 600, `ouverture ${opened} ms, recherche ${Math.round(ms)} ms`); await ctx.close();
+}]);
+
+const lanes = [lane(), lane()];
+
+// Aucun catalogue n'est contacté pour de vrai ; toute adresse extérieure est notée.
+const outside = [];
+const { ctx, page } = await newPage({ serviceWorkers: 'block' });
+await ctx.route(url => url.origin !== new URL(BASE).origin && url.protocol.startsWith('http'), route => {
+  const url = route.request().url(); outside.push(route.request().method() + ' ' + url + (route.request().postData() || ''));
+  const headers = { 'access-control-allow-origin': '*' };
+  if (url.includes('api.tvmaze.com')) return route.fulfill({ headers, json: [{ show: { name: 'Stranger Things', premiered: '2016-07-15', genres: ['Drama', 'Science-Fiction'], webChannel: { name: 'Netflix' }, image: { medium: 'https://static.tvmaze.com/m.jpg', original: 'https://static.tvmaze.com/o.jpg' } } }] });
+  if (url.includes('static.tvmaze.com')) return route.fulfill({ headers, contentType: 'image/png', body: fs.readFileSync(fx('series.png')) });
+  if (url.includes('openlibrary.org/search')) return route.fulfill({ headers, json: { docs: [] } });
+  return route.fulfill({ status: 503, headers, body: '' });
+});
+await page.goto(BASE);
+await page.waitForSelector('.tab');
+
+await test('premier lancement, ajout d’un film, données conservées après rechargement', async () => {
+  assert.match(await page.textContent('#screen'), /Ton étagère est prête/);
+  await go(page, 'watchlist');
+  await add(page, { name: 'Dune : deuxième partie', Creator: 'Denis Villeneuve' });
+  assert.deepEqual(await titles(page), ['Dune : deuxième partie']);
+  await page.reload(); await page.waitForSelector('#grid .card');
+  assert.deepEqual(await titles(page), ['Dune : deuxième partie']);
+});
+
+await test('titre obligatoire, lien invalide refusé, lien incomplet corrigé', async () => {
+  await page.click('.tab-add');
+  await page.click('#saveButton'); assert.match(await page.textContent('#formError'), /titre/);
+  await page.fill('#itemName', 'Test lien'); await page.fill('#itemUrl', 'pas un lien');
+  await page.click('#saveButton'); assert.match(await page.textContent('#formError'), /lien/i);
+  await page.fill('#itemUrl', 'www.allocine.fr/film/123'); await page.click('#saveButton'); await closed(page, '#formSheet');
+  assert.equal((await live(page)).find(i => i.name === 'Test lien').url, 'https://www.allocine.fr/film/123');
+});
+
+await test('doublon signalé, même écrit autrement', async () => {
+  await page.click('.tab-add'); await page.fill('#itemName', 'dune, DEUXIEME partie'); await page.click('#saveButton');
+  assert.match(await page.textContent('#formError'), /déjà dans ta watchlist/);
+  await page.click('#cancelForm'); assert.equal((await live(page)).length, 2);
+});
+
+await test('cocher « terminé » : annulable d’un second toucher, puis change de liste, date notée', async () => {
+  const check = card(page, 'Dune').locator('.check-btn'), gone = () => page.waitForFunction(() => ![...document.querySelectorAll('#grid .card-title')].some(t => t.textContent.includes('Dune')));
+  await check.click(); await page.waitForSelector('.card.done');
+  assert.match(await page.textContent('#statusTabs [data-value="done"]'), /1/);
+  await check.click(); await page.waitForFunction(() => !document.querySelector('.card.done')); await page.waitForTimeout(1700);
+  assert.ok((await titles(page)).includes('Dune : deuxième partie'));
+  assert.deepEqual((await live(page)).find(i => /Dune/.test(i.name)).history, [], 'hésitation sans trace');
+  await check.click(); await gone();
+  await page.click('#statusTabs [data-value="done"]');
+  assert.match(await card(page, 'Dune').textContent(), /Terminé le/);
+  assert.equal(await page.isVisible('#toast.show'), false, 'aucun message superflu');
+  await page.click('#statusTabs [data-value="todo"]');
+});
+
+await test('fiche : statut, progression, note, notes personnelles et collection enregistrés aussitôt', async () => {
+  await add(page, { type: 'series', name: 'Severance' });
+  await open(page, 'Severance');
+  await page.click('[data-act="detailStatus"][data-value="doing"]');
+  for (const [k, v] of [['season', '2'], ['episode', '3'], ['episodes', '10']]) { await page.fill(`[data-progress="${k}"]`, v); await page.locator(`[data-progress="${k}"]`).blur(); await page.waitForFunction(([k, v]) => document.querySelector(`[data-progress="${k}"]`)?.value === v, [k, v]); }
+  await page.waitForSelector('.progress .bar');
+  await page.fill('[data-detail="notes"]', 'Voir avec Léa');
+  await page.click('[data-act="newCollection"]'); await page.fill('#collectionName', 'Hiver'); await page.click('#collectionForm button');
+  await page.waitForSelector('[data-act="toggleCollection"][aria-pressed="true"]');
+  await page.click('[data-act="detailStatus"][data-value="done"]'); await page.click('[data-act="rate"][data-value="4"]'); await page.waitForSelector('.rating .on >> nth=3');
+  await page.click('[data-act="detailStatus"][data-value="doing"]'); await page.waitForSelector('.progress');
+  await closeTop(page);
+  const s = (await live(page)).find(i => i.name === 'Severance');
+  assert.deepEqual([s.status, s.rating, s.notes, s.collections, s.progress], ['doing', 4, 'Voir avec Léa', ['Hiver'], { season: 2, episode: 3, episodes: 10 }]);
+});
+
+await test('modifier : type et genre personnel, puis filtre par genre', async () => {
+  await open(page, 'Test lien'); await page.click('[data-act="editItem"]');
+  assert.equal(await page.inputValue('#itemUrl'), 'https://www.allocine.fr/film/123');
+  await page.click('#typeSwitch [data-type="book"]'); await page.click('#categoryChips [data-new]');
+  await page.fill('#newCategory', 'Cuisine'); await page.click('#addCategory');
+  await page.fill('#itemName', 'L’Éthique'); await page.fill('#itemCreator', 'Spinoza'); await page.click('#saveButton'); await closed(page, '#formSheet');
+  assert.match(await page.textContent('#detailSheet .byline'), /Livre, cuisine/); await closeTop(page);
+  await page.click('[data-act="openFilters"]'); await page.click('[data-act="pickFilter"][data-value="Cuisine"]'); await closeTop(page);
+  assert.deepEqual(await titles(page), ['L’Éthique']);
+  await page.click('[data-act="dropFilter"]');
+});
+
+await test('accueil : en cours, épisode suivant en un toucher, sections réglables', async () => {
+  await go(page, 'home');
+  assert.match(await page.textContent('.doing-row'), /Saison 2, épisode 3 sur 10/);
+  await page.click('[data-act="nextStep"]'); await page.waitForFunction(() => /épisode 4/.test(document.querySelector('.doing-row').textContent));
+  await page.click('[data-act="customizeHome"]'); await page.uncheck('[data-home="collections"]');
+  await page.click('[data-act="moveSection"][data-value="year"][data-by="-1"]'); await closeTop(page);
+  assert.equal(await page.isVisible('.collections'), false);
+  await page.reload(); await page.waitForSelector('.home-section'); assert.equal(await page.isVisible('.collections'), false, 'réglage conservé');
+  await page.evaluate(() => { const p = JSON.parse(localStorage['etagere.prefs']); delete p.home; localStorage['etagere.prefs'] = JSON.stringify(p); });
+  await page.reload(); await page.waitForSelector('.collections');
+});
+
+await test('import d’une capture : lecture locale, cadrage, recadrage, enregistrement', async () => {
+  await go(page, 'watchlist'); await importFiles(page, ['film.png']);
+  await page.waitForSelector('#analysis.done', { timeout: 60000 });
+  assert.equal(await page.inputValue('#itemName'), 'Interstellar'); assert.equal(await page.inputValue('#itemCreator'), 'Christopher Nolan');
+  assert.equal(await page.getAttribute('#typeSwitch [data-type="film"]', 'aria-checked'), 'true');
+  assert.equal(await page.getAttribute('#categoryChips [data-cat="Science-fiction"]', 'aria-checked'), 'true');
+  const auto = await page.$eval('#cropBox', b => [b.style.left, b.style.top, b.style.width, b.style.height].map(parseFloat));
+  [0, 6.3, 100, 56.3].forEach((v, i) => assert.ok(Math.abs(auto[i] - v) < 2, 'cadrage proposé ' + auto));
+  assert.equal(await page.isVisible('#titleChips'), true); assert.equal(await page.$eval('#formScroll', e => e.scrollWidth - e.clientWidth), 0, 'rien ne dépasse à droite');
+  await page.click('#cropButton'); await page.waitForTimeout(100);
+  const drag = async (sel, x, y) => { const st = await page.locator('#mediaStage').boundingBox(), h = await page.locator(sel).boundingBox(); await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2); await page.mouse.down(); await page.mouse.move(st.x + st.width * x, st.y + st.height * y, { steps: 6 }); await page.mouse.up(); };
+  await drag('.handle.se', .95, .62); await drag('.handle.nw', .05, .07);
+  await page.click('#cropButton'); await page.screenshot({ path: path.join(OUT, 'import-film.png') });
+  await page.click('#saveButton'); await closed(page, '#formSheet');
+  const it = (await live(page)).find(i => i.name === 'Interstellar'), img = (await rows(page, undefined, 'images')).find(i => i.id === it.id);
+  assert.ok(it.img && img.bytes > 5000 && img.bytes < 400000, `image compressée (${img?.bytes})`);
+  await page.waitForFunction(() => [...document.querySelectorAll('#grid .cover img')].some(i => i.naturalWidth > 0));
+});
+
+await test('import de plusieurs captures : seules les incertaines demandent une vérification', async () => {
+  const before = (await live(page)).length;
+  await importFiles(page, ['manga.png', 'blank.jpg', 'film.png']);
+  await page.waitForSelector('#queueSheet[open]');
+  await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 3 && !document.querySelector('.queue-row .spinner'), null, { timeout: 60000 });
+  const labels = await page.$$eval('.queue-row .verdict', v => v.map(x => x.textContent));
+  assert.deepEqual(labels, ['Prêt', 'Titre à saisir', 'Déjà dans ta collection']);
+  await page.screenshot({ path: path.join(OUT, 'import-queue.png') });
+  await page.click('[data-act="saveReady"]'); await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 2);
+  await page.click('.queue-row >> nth=0'); await page.waitForSelector('#formSheet[open]');
+  assert.equal(await page.inputValue('#itemName'), ''); assert.match(await page.textContent('#analysisStatusText'), /Aucun texte lisible/);
+  await page.click('#skipButton'); await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
+  await page.click('.queue-row'); await page.click('#skipButton'); await closed(page, '#queueSheet');
+  const after = await live(page); assert.equal(after.length, before + 1);
+  const manga = after.find(i => i.name === 'One Piece'); assert.equal(manga.category, 'manga'); assert.ok(manga.img);
+});
+
+await test('wishlist : prix lu, lien jamais inventé, lien collé, ouverture directe', async () => {
+  await go(page, 'wishlist'); await importFiles(page, ['product.png']);
+  await page.waitForSelector('#analysis.done', { timeout: 60000 });
+  assert.match(await page.inputValue('#itemName'), /^Sony WH-1000XM5/); assert.equal(await page.inputValue('#itemPrice'), '349,99 €');
+  assert.equal(await page.inputValue('#itemUrl'), '', 'aucun lien inventé'); assert.match(await page.textContent('#urlHint'), /amazon\.fr/);
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
+  await page.evaluate(() => navigator.clipboard.writeText('Regarde : https://www.amazon.fr/dp/B09XS7JWHH?ref=abc'));
+  await page.click('[data-paste="itemUrl"]'); await page.waitForFunction(() => document.getElementById('itemUrl').value !== '');
+  await page.click('#saveButton'); await closed(page, '#formSheet');
+  assert.equal(await page.getAttribute('.shop-link', 'href'), 'https://www.amazon.fr/dp/B09XS7JWHH?ref=abc');
+  assert.match(await page.textContent('#summary'), /349,99/);
+});
+
+await test('prix suivi à la main, priorité, comparaison de deux articles', async () => {
+  await open(page, 'Sony'); await page.fill('#newPrice', '299,5'); await page.click('#priceForm button');
+  await page.waitForFunction(() => /299,50/.test(document.querySelector('.price-line strong').textContent));
+  await page.click('[data-act="detailPriority"][data-value="2"]'); await page.waitForSelector('.stand .ribbon'); await closeTop(page);
+  await add(page, { name: 'Bose QuietComfort', Price: '250', Specs: 'Autonomie : 24 h' });
+  assert.match(await page.textContent('#summary'), /549,50/);
+  const box = await card(page, 'Bose').boundingBox();
+  await page.mouse.move(box.x + 60, box.y + 60); await page.mouse.down(); await page.waitForSelector('#menuSheet[open]'); await page.mouse.up(); await page.waitForTimeout(400);
+  await page.click('.menu-item:has-text("Comparer")'); await card(page, 'Sony').locator('.card-main').click(); await page.click('[data-act="comparePicked"]');
+  assert.match(await page.textContent('.compare .best'), /250,00/); assert.match(await page.textContent('.compare'), /24 h/); assert.match(await page.textContent('.compare'), /Non renseigné/);
+  await page.waitForTimeout(300); await page.screenshot({ path: path.join(OUT, 'compare.png') }); await closeTop(page);
+  assert.equal(await page.isVisible('#selectBar'), false);
+});
+
+await test('recherche dans toute la collection, sans accents ni casse, par collection', async () => {
+  await go(page, 'search'); const find = async q => { await page.fill('#searchInput', q); return titles(page); };
+  assert.deepEqual(await find('ETHIQUE spinoza'), ['L’Éthique']); assert.deepEqual(await find('lea'), ['Severance'], 'dans les notes');
+  assert.equal((await find('casque')).length, 1, 'articles compris');
+  await find('xyzxyz'); assert.match(await page.textContent('#emptyState'), /Aucun résultat/);
+  await page.click('[data-act="clearSearch"]'); await page.click('[data-act="searchCollection"]'); assert.deepEqual(await titles(page), ['Severance']); await page.click('[data-act="searchCollection"]');
+});
+
+await test('gestes : glisser à droite termine, à gauche supprime, annulation possible', async () => {
+  const swipe = async (text, dx) => { const b = await card(page, text).boundingBox(); await page.mouse.move(b.x + 150, b.y + 30); await page.mouse.down(); await page.mouse.move(b.x + 150 + dx, b.y + 32, { steps: 6 }); await page.mouse.up(); await page.waitForTimeout(450); };
+  await swipe('One Piece', 40); assert.equal((await live(page)).find(i => i.name === 'One Piece').status, 'todo', 'petit glissement sans effet');
+  assert.equal(await page.isVisible('#detailSheet'), false);
+  await swipe('One Piece', 110); await page.waitForSelector('.row.done:has-text("One Piece")'); assert.equal((await live(page)).find(i => i.name === 'One Piece').status, 'done');
+  const n = (await live(page)).length;
+  await swipe('One Piece', -110); await page.waitForSelector('#toast.show'); assert.equal((await live(page)).length, n - 1);
+  await page.click('#toastAction'); await card(page, 'One Piece').waitFor(); assert.equal((await live(page)).length, n);
+});
+
+await test('liste ou grille, tri de A à Z', async () => {
+  await go(page, 'watchlist'); await page.click('#statusTabs [data-value="all"]'); await page.click('[data-act="toggleView"]'); await page.waitForSelector('#grid.rows .row');
+  await page.click('[data-act="openFilters"]'); await page.click('[data-act="pickFilter"][data-value="az"]'); await closeTop(page);
+  const t = await titles(page); assert.ok(t.length > 3); assert.deepEqual(t, [...t].sort((a, b) => a.localeCompare(b, 'fr', { sensitivity: 'base' })));
+  await page.click('[data-act="toggleView"]');
+});
+
+await test('journal : dates retrouvées dans le calendrier', async () => {
+  await go(page, 'home'); await page.click('.appbar [data-act="openJournal"]');
+  assert.match(await page.textContent('.entries'), /Dune/); await page.click('.day:not(:disabled) >> nth=0'); await page.waitForTimeout(300);
+  await page.screenshot({ path: path.join(OUT, 'journal.png') }); await page.click('.entry >> nth=0'); await page.waitForSelector('#detailSheet[open]');
+  // Un message va dans la feuille affichée au-dessus, pas dans celle qu'elle recouvre.
+  await page.evaluate(async () => (await import('./js/ui.js')).notify('essai')); assert.equal(await page.textContent('#detailSheet [role="alert"]'), 'essai'); await closeTop(page); await closeTop(page);
+});
+
+let backupPath;
+await test('sauvegarde complète avec images, puis export d’une seule collection', async () => {
+  const total = (await live(page)).length;
+  await page.click('[data-act="openSettings"]');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('[data-act="exportData"]')]);
+  backupPath = path.join(OUT, dl.suggestedFilename()); await dl.saveAs(backupPath);
+  const data = JSON.parse(fs.readFileSync(backupPath, 'utf8')); assert.equal(data.version, 3); assert.equal(data.items.length, total);
+  assert.ok(data.items.filter(i => i.item.image?.data.startsWith('data:image/')).length >= 3);
+  await page.waitForFunction(() => /Tout est sauvegardé/.test(document.getElementById('backupStatus').textContent));
+  await page.selectOption('#exportScope', 'collection:Hiver');
+  const [part] = await Promise.all([page.waitForEvent('download'), page.click('[data-act="exportData"]')]);
+  assert.equal(JSON.parse(fs.readFileSync(await part.path(), 'utf8')).items.length, 1); assert.match(part.suggestedFilename(), /hiver/i);
+  await closeTop(page);
+});
+
+await test('restauration sur un appareil vierge, répétée sans doublon ; fichier abîmé refusé', async () => {
+  const { ctx, page: p } = await start(); const n = (await live(page)).length;
+  await p.click('[data-act="openSettings"]'); const msg = re => p.waitForFunction(r => new RegExp(r).test(document.querySelector('.sheet-message').textContent), re);
+  await p.setInputFiles('#restoreInput', backupPath); await msg(`${n} fiches ajoutées`); assert.equal((await live(p)).length, n);
+  await p.setInputFiles('#restoreInput', backupPath); await msg('Tout était déjà là');
+  await p.setInputFiles('#restoreInput', { name: 'x.json', mimeType: 'application/json', buffer: fs.readFileSync(backupPath).subarray(0, 900) }); await msg('incomplet'); assert.equal((await live(p)).length, n);
+  await closeTop(p); await go(p, 'watchlist'); await p.click('#statusTabs [data-value="all"]'); await p.waitForFunction(() => [...document.querySelectorAll('#grid .cover img')].filter(i => i.naturalWidth).length >= 2);
   await ctx.close();
 });
 
-// Tailles d'écran : pas de débordement horizontal, captures pour contrôle visuel.
-const sizes = [[320, 568, 'iphone-se1'], [375, 667, 'iphone-se'], [390, 844, 'iphone-13'], [430, 932, 'iphone-pro-max'], [768, 1024, 'ipad'], [1280, 800, 'desktop']];
-for (const [w, h, label] of sizes) {
+await test('corbeille : remettre une fiche, vider définitivement', async () => {
+  await go(page, 'watchlist'); await open(page, 'L’Éthique'); await page.click('[data-act="deleteItem"]'); await closed(page, '#detailSheet');
+  await go(page, 'home'); await page.click('[data-act="openSettings"]'); await page.click('[data-act="restoreItem"]'); await page.waitForFunction(() => !document.querySelector('[data-act="restoreItem"]'));
+  assert.ok((await live(page)).some(i => i.name === 'L’Éthique')); await closeTop(page);
+  await go(page, 'watchlist'); await open(page, 'L’Éthique'); await page.click('[data-act="deleteItem"]'); await closed(page, '#detailSheet');
+  await go(page, 'home'); await page.click('[data-act="openSettings"]'); await page.click('[data-act="emptyTrash"]'); assert.ok((await rows(page)).some(i => i.name === 'L’Éthique'), 'une confirmation est demandée');
+  await page.click('[data-act="emptyTrash"]'); await page.waitForFunction(() => !document.querySelector('[data-act="emptyTrash"]')); assert.ok(!(await rows(page)).some(i => i.name === 'L’Éthique')); await closeTop(page);
+});
+
+await test('genres et collections : renommer, puis retirer, sans perdre de fiche', async () => {
+  await page.click('[data-act="openSettings"]'); await page.click('[data-act="renameLabel"]'); await page.fill('.order-row form input', 'Décembre'); await page.click('.order-row form button');
+  await page.waitForSelector('.order-row:has-text("Décembre")'); assert.deepEqual((await live(page)).find(i => i.name === 'Severance').collections, ['Décembre']);
+  await page.click('[data-act="removeLabel"]'); await page.waitForFunction(() => !document.querySelector('[data-act="removeLabel"]')); assert.deepEqual((await live(page)).find(i => i.name === 'Severance').collections, []); await closeTop(page);
+});
+
+await test('apparence : automatique, claire, sombre, conservée à la réouverture', async () => {
+  const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await page.emulateMedia({ colorScheme: 'dark' }); assert.equal(await bg(), 'rgb(20, 27, 24)');
+  await page.click('[data-act="openSettings"]'); await page.click('[data-act="setTheme"][data-value="light"]'); assert.equal(await bg(), 'rgb(244, 245, 243)');
+  await page.reload(); await page.waitForSelector('.tab'); assert.equal(await bg(), 'rgb(244, 245, 243)');
+  await page.emulateMedia({ colorScheme: 'light' });
+});
+
+await test('confidentialité : rien n’est envoyé avant l’accord, puis seulement le titre', async () => {
+  assert.deepEqual(outside, [], 'aucune connexion extérieure pendant tout ce qui précède');
+  await go(page, 'watchlist'); await page.click('.tab-add'); await page.click('#typeSwitch [data-type="series"]');
+  await page.fill('#itemName', 'Stranger Things'); await page.fill('#itemNotes', 'note secrète'); await page.click('#findCover'); await page.waitForSelector('[data-act="allowOnline"]');
+  assert.deepEqual(outside, []); await page.screenshot({ path: path.join(OUT, 'online-ask.png') });
+  await page.click('[data-act="allowOnline"]'); await page.click('[data-act="useCover"]'); await closed(page, '#coverSheet'); await page.waitForSelector('#mediaStage:not([hidden])');
+  await page.click('#saveButton'); await closed(page, '#formSheet');
+  const s = (await live(page)).find(i => i.name === 'Stranger Things'); assert.ok(s.img); assert.equal(s.category, 'Science-fiction');
+  assert.deepEqual([...new Set(outside)], ['GET https://api.tvmaze.com/search/shows?q=Stranger%20Things', 'GET https://static.tvmaze.com/m.jpg', 'GET https://static.tvmaze.com/o.jpg']);
+});
+
+await test('catalogue activé : titre mal lu corrigé, affiche officielle ; en panne, l’import continue', async () => {
+  await open(page, 'Stranger Things'); await page.click('[data-act="deleteItem"]'); await closed(page, '#detailSheet');
+  await importFiles(page, ['series.png', 'film.png']);
+  await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 2 && !document.querySelector('.queue-row .spinner'), null, { timeout: 60000 });
+  assert.match(await page.textContent('.queue-row >> nth=0'), /Stranger Things.*Identifié sur TVmaze/s); assert.match(await page.textContent('.queue-row >> nth=1'), /Interstellar/);
+  await page.click('[data-act="dropQueue"]'); await page.click('[data-act="dropQueue"]'); await closed(page, '#queueSheet');
+  await go(page, 'home'); await page.click('[data-act="openSettings"]'); await page.uncheck('#onlineSwitch'); await closeTop(page);
+});
+
+await test('saisie conservée quand on ajoute une capture, mauvais fichier refusé', async () => {
+  await go(page, 'watchlist'); await page.click('.tab-add'); await page.fill('#itemNotes', 'conseillé par Léa');
+  await page.setInputFiles('#captureInput', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }); assert.match(await page.textContent('#formError'), /fichiers image/);
+  await page.setInputFiles('#captureInput', [fx('blank.jpg')]); await page.waitForSelector('#skipButton:not([hidden])'); assert.equal(await page.inputValue('#itemNotes'), 'conseillé par Léa');
+  await page.click('#cancelForm'); await closed(page, '#formSheet');
+});
+
+await test('affiches chargées à l’arrêt du défilement, mémoire libérée plus loin', async () => {
+  await page.evaluate(async () => { const { putAll, getImage, getAllItems } = await import('./js/db.js'); const src = (await getAllItems()).find(i => i.name === 'Interstellar'), image = await getImage(src.id), l = []; for (let i = 0; i < 240; i++) l.push({ item: { ...src, id: `x${i}`, name: `Affiche ${i}`, createdAt: i + 1 }, image }); await putAll(l); });
+  await page.reload(); await page.waitForSelector('.tab'); await go(page, 'watchlist'); await page.click('#statusTabs [data-value="all"]');
+  for (let i = 0; i < 12; i++) { await page.evaluate(() => scrollTo(0, 1e7)); await page.waitForTimeout(80); }
+  await page.evaluate(() => scrollTo(0, document.body.scrollHeight / 2));
+  await page.waitForFunction(() => { const v = [...document.querySelectorAll('.card img')].filter(i => { const r = i.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }); return v.length > 2 && v.every(i => i.naturalWidth); }, null, { timeout: 4000 });
+  assert.ok(await page.locator('.card').count() > 200); assert.ok(await page.locator('.card img[src]').count() < 60);
+  await page.evaluate(async () => (await import('./js/db.js')).removeAll(Array.from({ length: 240 }, (_, i) => `x${i}`))); await page.reload(); await page.waitForSelector('.tab');
+});
+
+// Tailles d'écran : rien ne dépasse, les boutons restent accessibles, dans les deux apparences.
+for (const [w, h, label] of [[320, 568, 'iphone-se1'], [375, 667, 'iphone-se'], [390, 844, 'iphone-13'], [430, 932, 'iphone-pro-max'], [768, 1024, 'ipad'], [1280, 800, 'desktop']]) {
   await test(`affichage ${label} ${w}×${h}`, async () => {
     await page.setViewportSize({ width: w, height: h });
-    await page.click('#statusToggle [data-status="all"]');
-    await page.waitForTimeout(150);
-    const overflow = await page.evaluate(w => Math.max(document.documentElement.scrollWidth, window.innerWidth) - w, w);
-    assert.ok(overflow <= 0, `débordement horizontal de ${overflow}px`);
-    await page.screenshot({ path: path.join(OUT, `size-${label}.png`) });
-    await page.locator('.card .card-main').first().click();
-    await page.waitForSelector('#itemSheet[open]');
-    try {
-      await page.waitForTimeout(800); // fin de l'animation d'ouverture
-      const sheet = await page.locator('#itemSheet').boundingBox();
-      await page.screenshot({ path: path.join(OUT, `size-${label}-form.png`) });
-      assert.ok(sheet.y >= -1 && sheet.width <= w + 1 && sheet.y + sheet.height <= h + 1, 'la fiche tient dans l’écran ' + JSON.stringify(sheet));
-      const save = await page.locator('#saveButton').boundingBox();
-      assert.ok(save.y + save.height <= h + 1 && save.height >= 44, 'bouton Enregistrer visible et assez grand');
-    } finally { await page.click('#cancelForm'); }
+    const fits = async where => { const over = await page.evaluate(w => Math.max(document.documentElement.scrollWidth, innerWidth) - w, w); assert.ok(over <= 0, `${where} : débordement de ${over}px`); };
+    for (const tab of ['home', 'watchlist', 'wishlist', 'search']) { await go(page, tab); await page.waitForTimeout(80); await fits(tab); await page.screenshot({ path: path.join(OUT, `size-${label}-${tab}.png`) }); }
+    await page.locator('#grid .card-main').first().click(); await page.waitForTimeout(400);
+    const inside = async id => { const b = await page.locator(id).boundingBox(), over = await page.$eval(`${id} .sheet-scroll`, e => e.scrollWidth - e.clientWidth); assert.ok(b.y >= -1 && b.width <= w + 1 && b.y + b.height <= h + 1 && over <= 0, `${id} tient dans l’écran ${JSON.stringify(b)} ${over}`); await page.screenshot({ path: path.join(OUT, `size-${label}${id.replace('#', '-')}.png`) }); };
+    await inside('#detailSheet'); await page.click('[data-act="editItem"]'); await page.waitForTimeout(400); await inside('#formSheet');
+    const save = await page.locator('#saveButton').boundingBox(); assert.ok(save.x + save.width <= w && save.height >= 44, 'Enregistrer visible et assez grand');
+    await page.click('#cancelForm'); await closeTop(page);
   });
 }
 
-await test('aucune erreur JavaScript ni violation CSP', async () => {
-  const relevant = problems.filter(p => !/favicon|net::ERR_INTERNET_DISCONNECTED|Estimating resolution|Detected \d+ diacritics/.test(p));
-  assert.deepEqual(relevant, []);
+await Promise.all(lanes);
+await test('aucune erreur JavaScript ni violation de la protection', async () => {
+  assert.deepEqual(problems.filter(p => !/favicon|net::ERR_INTERNET_DISCONNECTED|status of 503|SafetyCopyError: plein|Estimating resolution|Detected \d+ diacritics/.test(p)), []);
 });
 
 await browser.close();

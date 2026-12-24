@@ -47,8 +47,9 @@ try {
   await s('POST', '/url', { url: BASE });
 
   await test('ajout, puis données conservées après rechargement', async () => {
-    await until(`!document.getElementById('emptyState').hidden`);
-    await click('#addButton');
+    await until(`document.querySelector('.tab')`);
+    await click('.tab[data-value="watchlist"]');
+    await click('.tab-add');
     await type('#itemName', 'Dune');
     await click('#saveButton');
     await until(`document.querySelectorAll('.card').length === 1`);
@@ -56,7 +57,7 @@ try {
     await until(`document.querySelectorAll('.card').length === 1`);
   });
   await test('import d’une capture : lecture, cadrage, enregistrement avec image', async () => {
-    await click('#addButton');
+    await click('.tab-add');
     await type('#captureInput', path.join(here, 'fixtures/film.png'));
     await until(`document.querySelector('#analysis.done')`, 50000);
     assert.equal(await js(`return document.getElementById('itemName').value`), 'Interstellar');
@@ -72,17 +73,27 @@ try {
   });
   await test('sauvegarde : contenu complet et relisible', async () => {
     await js(`window.__file = null; const o = URL.createObjectURL; URL.createObjectURL = b => { if (b instanceof File) window.__file = b; return o.call(URL, b); }; HTMLAnchorElement.prototype.click = () => {};`);
-    await click('#dataButton');
-    await click('#exportButton');
-    await until(`window.__file || /Impossible|annul/i.test(document.getElementById('dataMessage').textContent)`);
+    await click('.tab[data-value="home"]');
+    await click('[data-act="openSettings"]');
+    await until(`document.querySelector('#settingsSheet').open`);
+    await click('[data-act="exportData"]');
+    await until(`window.__file || document.querySelector('.sheet-message').textContent`);
     const out = JSON.parse(await jsAsync(`return await window.__file.text()`));
     assert.equal(out.items.length, 2);
-    assert.ok(out.items.some(i => i.image?.data.startsWith('data:image/jpeg;base64,')));
-    await click('#dataSheet [data-close]');
+    assert.ok(out.items.some(i => i.item.image?.data.startsWith('data:image/jpeg;base64,')));
+    await click('#settingsSheet [data-act="closeSheet"]');
   });
   await test('service worker actif, app entière disponible sur l’appareil', async () => {
     const r = await jsAsync(`await navigator.serviceWorker.ready; const n = (await caches.keys()).find(k => k.startsWith('etagere-shell')); const c = await caches.open(n); const r = await c.match('./js/app.js'); return [navigator.serviceWorker.controller != null, (await c.keys()).length, (await r.text()).length > 1000];`);
-    assert.equal(r[0], true); assert.ok(r[1] >= 13, `${r[1]} fichiers`); assert.equal(r[2], true);
+    assert.equal(r[0], true); assert.ok(r[1] >= 28, `${r[1]} fichiers`); assert.equal(r[2], true);
+  });
+  await test('fiche et réglages : ouverture, polices et couleurs chargées', async () => {
+    await click('.tab[data-value="search"]'); await click('.row .card-main');
+    await until(`document.querySelector('#detailSheet').open`); await wait(400);
+    assert.ok(await js(`return document.fonts.check('20px Bricolage')`), 'police des titres');
+    assert.ok(await js(`const r = document.querySelector('#detailSheet').getBoundingClientRect(); return r.bottom <= innerHeight + 1 && r.width <= innerWidth`), 'fiche dans l’écran');
+    if (process.env.SHOT) (await import('fs')).writeFileSync(process.env.SHOT.replace('.png', '-fiche.png'), Buffer.from(await s('GET', '/screenshot'), 'base64'));
+    await click('#detailSheet [data-act="closeSheet"]');
   });
   await test('aucun débordement horizontal', async () => {
     assert.ok(await js(`return document.documentElement.scrollWidth <= innerWidth`));

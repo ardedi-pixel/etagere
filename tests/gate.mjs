@@ -33,10 +33,18 @@ await check('numéro de version identique partout', () => {
   return a === b && JSON.parse(read('version.json')).v === a ? '' : `service-worker ${a}, app ${b}, version.json ${read('version.json')}`;
 });
 await check('tous les fichiers de l’app disponibles hors ligne', () => ['index.html', 'styles.css', ...js].filter(f => !shell.includes(f)).concat(shell.filter(f => !fs.existsSync(path.join(root, f)))).join(', '));
-await check('confidentialité : aucune adresse externe dans l’app', () => {
+// Seules sorties possibles : ces catalogues, uniquement depuis js/lookup.js (texte recherché, après accord de l'utilisateur).
+const CATALOGUES = ['api.tvmaze.com', 'static.tvmaze.com', 'openlibrary.org', 'covers.openlibrary.org', 'archive.org', '*.us.archive.org', 'fr.wikipedia.org', 'en.wikipedia.org', 'upload.wikimedia.org'];
+await check('confidentialité : aucune adresse externe hors catalogues autorisés', () => {
   const csp = read('index.html').match(/Content-Security-Policy" content="([^"]+)/)?.[1] || '';
-  if (!csp.includes("default-src 'self'") || /https?:|\*/.test(csp)) return `protection affaiblie : ${csp}`;
-  return ['index.html', 'styles.css', 'service-worker.js', ...js].flatMap(f => [...read(f).matchAll(/https?:\/\/[a-z0-9][\w.-]+\.\w+/gi)].map(m => m[0]).filter(u => !['http://www.w3.org', 'https://site.com'].includes(u)).map(u => `${f} : ${u}`)).join('\n');
+  const rules = Object.fromEntries(csp.split(';').map(r => r.trim().split(/\s+/)).map(([k, ...v]) => [k, v]));
+  const hosts = (rules['connect-src'] || []).filter(v => v.startsWith('http')).map(v => v.replace('https://', '')).sort();
+  if (!rules['default-src']?.includes("'self'") || hosts.join() !== [...CATALOGUES].sort().join()) return `protection modifiée : ${csp}`;
+  if (Object.entries(rules).some(([k, v]) => k !== 'connect-src' && v.some(x => /http|\*/.test(x)))) return `protection affaiblie : ${csp}`;
+  const post = ['js/lookup.js'].filter(f => /method|body|FormData|putAll|getImage|items\(/.test(read(f)));
+  if (post.length) return 'js/lookup.js ne doit envoyer que le texte recherché';
+  return ['index.html', 'styles.css', 'service-worker.js', ...js].flatMap(f => [...read(f).replace(/connect-src [^;]+/, '').matchAll(/https?:\/\/[a-z0-9$][\w.${}-]+\.\w+/gi)].map(m => m[0])
+    .filter(u => !['http://www.w3.org', 'https://site.com'].includes(u) && !(f === 'js/lookup.js' && [...CATALOGUES, '${lang}.wikipedia.org'].includes(u.replace('https://', '')))).map(u => `${f} : ${u}`)).join('\n');
 });
 
 let base = LIVE, server;
@@ -46,7 +54,7 @@ if (live) {
     return diff.filter(Boolean).join(', ');
   });
 } else {
-  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
   server = http.createServer((req, res) => {
     const file = path.join(root, path.normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/\/$/, '/index.html'));
     fs.readFile(file, (err, body) => { res.writeHead(err ? 404 : 200, { 'content-type': types[path.extname(file)] || 'application/octet-stream' }); res.end(body); });
